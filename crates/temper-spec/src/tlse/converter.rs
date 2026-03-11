@@ -511,13 +511,19 @@ mod tests {
     use super::*;
     use crate::tlse::parse_tlse_xml;
 
-    const MINIMAL_API_XML: &str = include_str!(
-        "../../../../../gensim/experimental/v2/test-apps/minimal-api/spec.xml"
-    );
+    fn load_minimal_api_xml() -> String {
+        let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let path = std::path::Path::new(&manifest)
+            .join("../../../../../gensim/experimental/v2/test-apps/minimal-api/spec.xml");
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|_| panic!("gensim fixture not found at {}", path.display()))
+    }
 
     #[test]
+    #[ignore = "requires gensim repo fixture"]
     fn test_convert_minimal_api() {
-        let system = parse_tlse_xml(MINIMAL_API_XML).expect("should parse");
+        let xml = load_minimal_api_xml();
+        let system = parse_tlse_xml(&xml).expect("should parse");
         let automata = tlse_to_ioa(&system).expect("should convert");
 
         assert_eq!(automata.len(), 2);
@@ -558,8 +564,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires gensim repo fixture"]
     fn test_automaton_to_toml() {
-        let system = parse_tlse_xml(MINIMAL_API_XML).expect("should parse");
+        let xml = load_minimal_api_xml();
+        let system = parse_tlse_xml(&xml).expect("should parse");
         let automata = tlse_to_ioa(&system).expect("should convert");
 
         let api = automata.iter().find(|a| a.automaton.name == "Api").unwrap();
