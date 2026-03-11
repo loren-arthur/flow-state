@@ -743,5 +743,35 @@ pub fn graph_tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "enter_design_mode",
+            "description": "Start a Newton design session. Returns a session_token required by write_node, write_edge, write_spec_update.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "commit",
+            "description": "Commit the active design session. Runs Temper verification on modified specs. Returns {committed:true} on success or a validation error if specs fail.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "abort",
+            "description": "Abort the active design session, discarding all uncommitted changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
