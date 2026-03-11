@@ -25,6 +25,9 @@ members = [
     "crates/temper-wasm-sdk",
     "crates/temper-sdk",
     "crates/temper-sandbox",
+    "crates/temper-graph",
+    "crates/temper-ground",
+    "crates/temper-represent",
     "reference-apps/ecommerce",
     "reference-apps/oncall",
 ]
@@ -129,6 +132,9 @@ temper-wasm = { path = "crates/temper-wasm" }
 temper-wasm-sdk = { path = "crates/temper-wasm-sdk" }
 temper-sdk = { path = "crates/temper-sdk" }
 temper-sandbox = { path = "crates/temper-sandbox" }
+temper-graph = { path = "crates/temper-graph" }
+temper-ground = { path = "crates/temper-ground" }
+temper-represent = { path = "crates/temper-represent" }
 
 # WASM runtime
 wasmtime = { version = "29", features = ["component-model"] }

@@ -5469,6 +5469,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "temper-graph"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.18",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "temper-ground"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "temper-graph",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
 name = "temper-jit"
 version = "0.1.0"
 dependencies = [
@@ -5587,6 +5611,19 @@ dependencies = [
  "tracing",
  "uuid",
  "wiremock",
+]
+
+[[package]]
+name = "temper-represent"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "temper-graph",
+ "temper-verify",
+ "thiserror 2.0.18",
+ "tokio",
+ "toml",
 ]
 
 [[package]]

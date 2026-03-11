@@ -13,6 +13,7 @@ pub mod cross_invariant;
 pub mod csdl;
 pub mod model;
 pub mod naming;
+pub mod tlse;
 
 /// TLA+ specification extractor (legacy — prefer [`automaton`] for new specs).
 pub mod tlaplus;
@@ -31,3 +32,8 @@ pub use csdl::{CsdlDocument, CsdlParseError, parse_csdl};
 pub use model::{SpecModel, SpecSource, build_spec_model, build_spec_model_mixed};
 pub use naming::{to_pascal_case, to_snake_case};
 pub use tlaplus::{Invariant, StateMachine, Transition, extract_state_machine};
+pub use tlse::{
+    CircaPhysics, TlseSystem, TlseService, TlseMetrics, TlseMetricBinding, TlseKnob,
+    TlseOperation, TlseTrigger, TlseBehavior, TlseIncident, TlseInjection,
+    automaton_to_toml, parse_tlse_xml, tlse_to_ioa, TlseParseError, TlseConversionError,
+};

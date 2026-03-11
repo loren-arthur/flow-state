@@ -1,0 +1,19 @@
+[package]
+name = "temper-represent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Representation manager, confidence scorer, and delta projector for Newton design sessions"
+
+[dependencies]
+temper-graph = { workspace = true }
+temper-verify = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml = "0.8"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
