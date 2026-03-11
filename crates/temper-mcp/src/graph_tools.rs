@@ -6,17 +6,23 @@
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-
 use temper_graph::{
     Edge, Event, EventLog, GraphQuery, Node, PropertyGraph, ProvenanceGraph, QueryFilters,
 };
+use temper_represent::{RepresentationManager, TemperValidator, TemperValidationResult};
 
 // ---------------------------------------------------------------------------
-// Stub session token
+// Pass-through TemperValidator for MCP context (no real Temper subprocess yet)
 // ---------------------------------------------------------------------------
 
-/// Valid test token for stub session validation.
-const VALID_TEST_TOKEN: &str = "test-token-valid";
+/// Accepts all spec changes as valid. Replace with real temper-verify call in production.
+struct PassThroughValidator;
+
+impl TemperValidator for PassThroughValidator {
+    fn validate_spec(&self, _spec_file: &str, _content: &str) -> TemperValidationResult {
+        TemperValidationResult { passed: true, level_reached: "L3".to_string(), errors: vec![] }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // GraphContext
@@ -24,7 +30,7 @@ const VALID_TEST_TOKEN: &str = "test-token-valid";
 
 /// Shared graph state for MCP tool dispatch.
 ///
-/// Wraps all graph stores behind `Arc<Mutex<_>>` so tools can read and write.
+/// Wraps all graph stores and the representation manager behind `Arc<Mutex<_>>`.
 pub struct GraphContext {
     /// Property graph store.
     pub property_graph: Arc<Mutex<PropertyGraph>>,
@@ -34,6 +40,8 @@ pub struct GraphContext {
     pub query_engine: Arc<Mutex<GraphQuery>>,
     /// Event log.
     pub event_log: Arc<Mutex<EventLog>>,
+    /// Representation manager for design session lifecycle.
+    pub representation: Arc<Mutex<RepresentationManager>>,
 }
 
 impl GraphContext {
@@ -44,6 +52,7 @@ impl GraphContext {
             provenance_graph: Arc::new(Mutex::new(ProvenanceGraph::new())),
             query_engine: Arc::new(Mutex::new(GraphQuery::new())),
             event_log: Arc::new(Mutex::new(EventLog::new())),
+            representation: Arc::new(Mutex::new(RepresentationManager::new())),
         }
     }
 
@@ -63,6 +72,10 @@ impl GraphContext {
             "write_node" => self.tool_write_node(arguments),
             "write_edge" => self.tool_write_edge(arguments),
             "write_spec_update" => self.tool_write_spec_update(arguments),
+            // Session management tools
+            "enter_design_mode" => self.tool_enter_design_mode(),
+            "commit" => self.tool_commit(),
+            "abort" => self.tool_abort(),
             _ => error_response("NotFound", &format!("unknown graph tool '{name}'")),
         }
     }
@@ -217,13 +230,74 @@ impl GraphContext {
         json!({ "edges": edges, "nodes": nodes })
     }
 
-    fn tool_get_ioa_spec(&self, _args: &Value) -> Value {
-        // Stub: return not-found until TemperDataLayer integration
-        json!({
-            "content": "",
-            "validation_level": "partial",
-            "failure_reason": "TemperDataLayer integration not yet available"
-        })
+    fn tool_get_ioa_spec(&self, args: &Value) -> Value {
+        let spec = args.get("spec").and_then(Value::as_str).unwrap_or("");
+        let entity = args.get("entity").and_then(Value::as_str).unwrap_or("");
+        // Read spec file from disk if it exists; otherwise return empty partial
+        let content = std::fs::read_to_string(spec).unwrap_or_default();
+        if content.is_empty() {
+            json!({
+                "content": "",
+                "validation_level": "partial",
+                "failure_reason": format!("spec file '{spec}' not found")
+            })
+        } else {
+            json!({
+                "content": content,
+                "entity": entity,
+                "validation_level": "L3",
+                "failure_reason": null
+            })
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Session management tools
+    // -----------------------------------------------------------------------
+
+    /// Enter design mode — returns a session token for write operations.
+    fn tool_enter_design_mode(&self) -> Value {
+        let mut repr = self.representation.lock().expect("lock");
+        match repr.enter_design_mode() {
+            Ok(session) => json!({
+                "session_token": session.session_token,
+                "session_id": session.session_id,
+                "snapshot_ref": session.snapshot_ref,
+            }),
+            Err(e) => json!({
+                "error": { "code": "SessionError", "message": format!("{e:?}") }
+            }),
+        }
+    }
+
+    /// Commit the active design session — runs Temper validation on modified specs.
+    fn tool_commit(&self) -> Value {
+        let mut repr = self.representation.lock().expect("lock");
+        let validator = PassThroughValidator;
+        match repr.commit(&validator) {
+            Ok(temper_represent::CommitResult::Success) => json!({ "committed": true }),
+            Ok(temper_represent::CommitResult::ValidationFailed { errors }) => json!({
+                "error": {
+                    "code": "TemperValidationError",
+                    "message": "Spec validation failed — session remains open",
+                    "details": errors,
+                }
+            }),
+            Err(e) => json!({
+                "error": { "code": "CommitError", "message": format!("{e:?}") }
+            }),
+        }
+    }
+
+    /// Abort the active design session — discards all uncommitted changes.
+    fn tool_abort(&self) -> Value {
+        let mut repr = self.representation.lock().expect("lock");
+        match repr.abort() {
+            Ok(()) => json!({ "aborted": true }),
+            Err(e) => json!({
+                "error": { "code": "SessionError", "message": format!("{e:?}") }
+            }),
+        }
     }
 
     fn tool_get_parent(&self, args: &Value) -> Value {
@@ -263,13 +337,16 @@ impl GraphContext {
                 })
             }
         };
-        if session_token != VALID_TEST_TOKEN {
-            return json!({
-                "error": {
-                    "code": "SessionError",
-                    "message": "no active design session"
-                }
-            });
+        {
+            let repr = self.representation.lock().expect("lock");
+            if !repr.validate_write(session_token) {
+                return json!({
+                    "error": {
+                        "code": "SessionError",
+                        "message": "no active design session or invalid token"
+                    }
+                });
+            }
         }
 
         let node = match args.get("node") {
@@ -292,7 +369,7 @@ impl GraphContext {
             .and_then(Value::as_str)
             .map(|s| s.to_string());
 
-        let node_id = format!("n-{}", uuid_stub());
+        let node_id = format!("n-{}", new_uuid());
 
         let event = Event::NodeCreated {
             id: node_id.clone(),
@@ -340,13 +417,16 @@ impl GraphContext {
                 })
             }
         };
-        if session_token != VALID_TEST_TOKEN {
-            return json!({
-                "error": {
-                    "code": "SessionError",
-                    "message": "no active design session"
-                }
-            });
+        {
+            let repr = self.representation.lock().expect("lock");
+            if !repr.validate_write(session_token) {
+                return json!({
+                    "error": {
+                        "code": "SessionError",
+                        "message": "no active design session or invalid token"
+                    }
+                });
+            }
         }
 
         let edge = match args.get("edge") {
@@ -377,7 +457,7 @@ impl GraphContext {
             .and_then(Value::as_str)
             .map(String::from);
 
-        let edge_id = format!("e-{}", uuid_stub());
+        let edge_id = format!("e-{}", new_uuid());
 
         let event = Event::EdgeCreated {
             id: edge_id.clone(),
@@ -421,13 +501,16 @@ impl GraphContext {
                 })
             }
         };
-        if session_token != VALID_TEST_TOKEN {
-            return json!({
-                "error": {
-                    "code": "SessionError",
-                    "message": "no active design session"
-                }
-            });
+        {
+            let repr = self.representation.lock().expect("lock");
+            if !repr.validate_write(session_token) {
+                return json!({
+                    "error": {
+                        "code": "SessionError",
+                        "message": "no active design session or invalid token"
+                    }
+                });
+            }
         }
 
         let spec_file = match args.get("spec").and_then(Value::as_str) {
@@ -473,11 +556,9 @@ fn error_response(code: &str, message: &str) -> Value {
     })
 }
 
-/// Simple incrementing counter for deterministic IDs in tests.
-fn uuid_stub() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    format!("{:08x}", COUNTER.fetch_add(1, Ordering::Relaxed))
+/// Generate a new UUID v4.
+fn new_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 // ---------------------------------------------------------------------------

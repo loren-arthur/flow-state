@@ -121,6 +121,9 @@ pub(super) async fn dispatch_json_value(ctx: &mut RuntimeContext, raw: Value) ->
                     | "write_node"
                     | "write_edge"
                     | "write_spec_update"
+                    | "enter_design_mode"
+                    | "commit"
+                    | "abort"
             );
 
             if is_graph_tool {

@@ -370,6 +370,12 @@ async fn write_node_accepted_with_valid_token() {
     let graph_ctx = Arc::new(GraphContext::new());
     let ctx = make_ctx_with_graph(graph_ctx.clone());
 
+    // Enter design mode to get a real session token
+    let dm_response = rpc(&ctx, call_graph_tool(7, "enter_design_mode", json!({}))).await;
+    let (dm_result, dm_err) = tool_result(&dm_response);
+    assert!(!dm_err, "enter_design_mode should succeed: {dm_result:#}");
+    let session_token = dm_result["session_token"].as_str().expect("session_token").to_string();
+
     let response = rpc(
         &ctx,
         call_graph_tool(
@@ -377,7 +383,7 @@ async fn write_node_accepted_with_valid_token() {
             "write_node",
             json!({
                 "node": {"layer": "COMPONENT", "type": "STATE"},
-                "session_token": "test-token-valid"
+                "session_token": session_token
             }),
         ),
     )
@@ -415,6 +421,12 @@ async fn write_edge_creates_and_is_queryable() {
     seed_graph(&graph_ctx);
     let ctx = make_ctx_with_graph(graph_ctx);
 
+    // Enter design mode to get a real session token
+    let dm_response = rpc(&ctx, call_graph_tool(9, "enter_design_mode", json!({}))).await;
+    let (dm_result, dm_err) = tool_result(&dm_response);
+    assert!(!dm_err, "enter_design_mode should succeed: {dm_result:#}");
+    let session_token = dm_result["session_token"].as_str().expect("session_token").to_string();
+
     let response = rpc(
         &ctx,
         call_graph_tool(
@@ -427,7 +439,7 @@ async fn write_edge_creates_and_is_queryable() {
                     "edge_type": "CROSS_BRANCH_DEP",
                     "branch_id": "br-1"
                 },
-                "session_token": "test-token-valid"
+                "session_token": session_token
             }),
         ),
     )
