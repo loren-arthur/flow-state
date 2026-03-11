@@ -368,38 +368,50 @@ impl GraphContext {
             .get("parent_id")
             .and_then(Value::as_str)
             .map(|s| s.to_string());
+        let name = node.get("name").and_then(Value::as_str).map(|s| s.to_string());
+        let layer_binding = node.get("layer_binding");
 
         let node_id = format!("n-{}", new_uuid());
+        let now = "2026-01-01T00:00:00Z".to_string();
 
-        let event = Event::NodeCreated {
+        let created = Event::NodeCreated {
             id: node_id.clone(),
-            parent_id,
-            layer,
-            node_type,
-            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            parent_id: parent_id.clone(),
+            layer: layer.clone(),
+            node_type: node_type.clone(),
+            timestamp: now.clone(),
         };
 
-        // Append to event log
-        {
-            let mut log = self.event_log.lock().expect("lock");
-            if let Err(e) = log.append(event.clone()) {
-                return error_response("Error", &e.to_string());
-            }
-        }
-
-        // Apply to property graph
-        {
-            let mut pg = self.property_graph.lock().expect("lock");
-            if let Err(e) = pg.apply_event(&event) {
-                return error_response("Error", &e.to_string());
-            }
-        }
-
-        // Update query index
-        {
+        // Helper to append + apply one event
+        let apply = |ev: Event| -> Result<(), String> {
+            self.event_log.lock().expect("lock").append(ev.clone()).map_err(|e| e.to_string())?;
+            self.property_graph.lock().expect("lock").apply_event(&ev).map_err(|e| e.to_string())?;
             let pg = self.property_graph.lock().expect("lock");
-            let mut qe = self.query_engine.lock().expect("lock");
-            qe.on_event(&event, &pg);
+            self.query_engine.lock().expect("lock").on_event(&ev, &pg);
+            Ok(())
+        };
+
+        if let Err(e) = apply(created) {
+            return error_response("Error", &e);
+        }
+
+        // Emit NodeLayerBound if layer_binding or name provided
+        let binding_spec = layer_binding.and_then(|b| b.get("spec")).and_then(Value::as_str).unwrap_or("").to_string();
+        let binding_entity = layer_binding.and_then(|b| b.get("entity")).and_then(Value::as_str)
+            .or(name.as_deref()).unwrap_or("").to_string();
+        let binding_state = layer_binding.and_then(|b| b.get("state")).and_then(Value::as_str)
+            .map(|s| s.to_string());
+
+        if !binding_entity.is_empty() {
+            let bound = Event::NodeLayerBound {
+                node_id: node_id.clone(),
+                spec: binding_spec,
+                entity: binding_entity,
+                state_or_action: binding_state,
+            };
+            if let Err(e) = apply(bound) {
+                return error_response("Error", &e);
+            }
         }
 
         json!({ "node_id": node_id })
@@ -692,9 +704,19 @@ pub fn graph_tool_definitions() -> Vec<Value> {
                         "type": "object",
                         "description": "Node specification",
                         "properties": {
-                            "layer": { "type": "string" },
-                            "type": { "type": "string" },
-                            "parent_id": { "type": "string" }
+                            "layer": { "type": "string", "description": "SERVICE, COMPONENT, ENTITY, FUNCTION, UI_STATE" },
+                            "type": { "type": "string", "description": "STATE, PROBE_POINT, INTEGRATION_POINT" },
+                            "parent_id": { "type": "string" },
+                            "name": { "type": "string", "description": "Human-readable name (used in graph_query)" },
+                            "layer_binding": {
+                                "type": "object",
+                                "description": "Link to IOA spec entity/state — makes node searchable",
+                                "properties": {
+                                    "spec": { "type": "string" },
+                                    "entity": { "type": "string" },
+                                    "state": { "type": "string" }
+                                }
+                            }
                         }
                     },
                     "session_token": { "type": "string", "description": "Design session token" }
