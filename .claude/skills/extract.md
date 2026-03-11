@@ -12,8 +12,8 @@ The extraction pipeline orchestrates parallel sub-agents — one per discovered 
 3. PARALLEL: one service extraction sub-agent per service
 4. SEQUENTIAL: coordinating agent synthesizes all service outputs
 5. Generate IOA TOML + CSDL
-6. POST to Temper server for verification
-7. If verification fails: iterate (max 2 cycles)
+6. POST to Temper server for verification (+ retry on failure, max 2 cycles)
+7. Populate Newton property graph via temper-graph MCP tools
 8. Announce success
 ```
 
@@ -246,7 +246,82 @@ Return the corrected IOA TOML.
 3. Re-deploy with the fixed specs
 4. If still failing after 2 cycles, tell the user what's wrong and ask for guidance
 
-## Step 7: Announce Success
+## Step 7: Populate Newton Property Graph
+
+After all entities pass Temper verification, write them into the Newton property graph via the `temper-graph` MCP server (configured in `.mcp.json`).
+
+### 7a. Enter design mode
+
+```
+enter_design_mode()
+→ { session_token: "<token>", session_id: "<id>", snapshot_ref: N }
+```
+
+Save the `session_token` — every write call requires it.
+
+### 7b. Write service nodes
+
+For each discovered service, write a SERVICE node:
+
+```
+write_node({
+  layer: "SERVICE",
+  type: "STATE",
+  name: "<service_name>"
+}, session_token)
+→ { node_id: "svc-<uuid>" }
+```
+
+Save each service `node_id`.
+
+### 7c. Write entity state nodes
+
+For each canonical entity and each of its states, write an ENTITY node under the service:
+
+```
+write_node({
+  layer: "ENTITY",
+  type: "STATE",
+  parent_id: "<svc_node_id>",
+  name: "<EntityName>.<StateName>",
+  impl_refs: [{ file: "<file>", line: <line>, function: "<symbol>" }],
+  layer_binding: { spec: "<entity>.ioa.toml", entity: "<EntityName>", state: "<StateName>" }
+}, session_token)
+→ { node_id: "n-<uuid>" }
+```
+
+Save the `node_id` for each state (you'll need them for edges).
+
+### 7d. Write transition edges
+
+For each transition between states, write a FLOW edge:
+
+```
+write_edge({
+  from_id: "<from_state_node_id>",
+  to_id: "<to_state_node_id>",
+  edge_type: "FLOW",
+  action: "<transition_name>",
+  layer_binding: { spec: "<entity>.ioa.toml", entity: "<EntityName>", transition: "<transition_name>" }
+}, session_token)
+→ { edge_id: "e-<uuid>" }
+```
+
+### 7e. Commit the graph
+
+```
+commit()
+→ { committed: true }
+```
+
+If commit fails (which it shouldn't for extraction — the PassThroughValidator accepts all specs), report the error but do not block the user.
+
+### 7f. Error handling
+
+If the `temper-graph` MCP server is not available (tools not in scope), skip this step silently — the IOA specs are still deployed to Temper and the user can run `/walkthrough` once the MCP server is configured. Log a note:
+> "Graph population skipped — `temper-graph` MCP server not connected. The IOA specs are live at Temper. Connect the graph MCP server and re-run `/extract` to populate the graph for `/walkthrough`."
+
+## Step 8: Announce Success
 
 Once all entities pass verification:
 
