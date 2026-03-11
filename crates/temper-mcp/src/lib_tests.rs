@@ -138,6 +138,7 @@ async fn mcp_initialize_handshake() {
                     "name": "claude-code",
                     "version": "1.0.42"
                 }
+                "protocolVersion": "2024-11-05"
             }
         }),
     )
