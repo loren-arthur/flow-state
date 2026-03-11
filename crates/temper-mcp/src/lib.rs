@@ -1,9 +1,14 @@
 //! stdio MCP server exposing Temper Code Mode tools.
 
+use std::path::PathBuf;
+
+mod convert;
+pub mod graph_tools;
 mod protocol;
 mod runtime;
 
 pub mod repl;
+pub use graph_tools::GraphContext;
 pub use runtime::run_stdio_server;
 
 #[cfg(test)]
@@ -37,3 +42,7 @@ pub struct McpConfig {
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "graph_tools_tests.rs"]
+mod graph_tools_tests;

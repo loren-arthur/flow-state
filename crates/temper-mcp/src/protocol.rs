@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::runtime::ClientInfo;
 use super::{MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, RuntimeContext};
+use super::graph_tools::graph_tool_definitions;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -105,6 +106,44 @@ pub(super) async fn dispatch_json_value(ctx: &mut RuntimeContext, raw: Value) ->
                     ));
                 }
             };
+
+            // Graph tools use structured arguments, not code strings.
+            let is_graph_tool = matches!(
+                params.name.as_str(),
+                "graph_query"
+                    | "load_node"
+                    | "load_subgraph"
+                    | "get_adjacent"
+                    | "get_provenance"
+                    | "get_ioa_spec"
+                    | "get_parent"
+                    | "get_verification_flows"
+                    | "write_node"
+                    | "write_edge"
+                    | "write_spec_update"
+            );
+
+            if is_graph_tool {
+                if let Some(ref graph_ctx) = ctx.graph_context {
+                    let result = graph_ctx.dispatch(&params.name, &params.arguments);
+                    let text = serde_json::to_string_pretty(&result)
+                        .unwrap_or_else(|_| result.to_string());
+                    let has_error = result.get("error").is_some();
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{"type": "text", "text": text}],
+                            "isError": has_error
+                        }
+                    }));
+                }
+                return Some(json_rpc_error(
+                    id,
+                    -32602,
+                    format!("graph tools not available: no GraphContext configured"),
+                ));
+            }
 
             let code = match params.arguments.get("code").and_then(Value::as_str) {
                 Some(code) => code,
@@ -234,4 +273,38 @@ You cannot approve or set policies — only humans can do that.";
             "additionalProperties": false
         }
     })]
+    let mut tools = vec![
+        json!({
+            "name": "search",
+            "description": "Run sandboxed Python against loaded IOA specs. The code receives `spec` and must `return` JSON-serializable data.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Python snippet. Use `return ...` as the final statement."
+                    }
+                },
+                "required": ["code"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "execute",
+            "description": "Run sandboxed Python against live Temper API. The code receives `temper` with methods: list/get/create/action/patch.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Python snippet. Use async calls like `await temper.list(...)` and `return ...`."
+                    }
+                },
+                "required": ["code"],
+                "additionalProperties": false
+            }
+        }),
+    ];
+    tools.extend(graph_tool_definitions());
+    tools
 }

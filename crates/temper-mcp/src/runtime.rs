@@ -5,6 +5,8 @@ use monty::MontyObject;
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use super::McpConfig;
+use super::convert::{json_to_monty_object, monty_object_to_json};
+use super::graph_tools::GraphContext;
 use super::protocol::dispatch_json_line;
 
 /// Client identity received from the MCP `initialize` handshake.
@@ -34,6 +36,15 @@ pub(crate) struct RuntimeContext {
     /// Timestamp when this MCP session started (used for agent ID derivation).
     pub(crate) started_at: std::time::Instant,
     sandbox: temper_sandbox::runner::PersistentSandbox,
+/// Runtime context for the MCP server.
+#[derive(Clone)]
+pub(super) struct RuntimeContext {
+    pub(super) spec: Value,
+    pub(super) app_metadata: BTreeMap<String, AppMetadata>,
+    pub(super) temper_port: u16,
+    pub(super) http: reqwest::Client,
+    /// Optional graph context for Newton graph tools.
+    pub(super) graph_context: Option<std::sync::Arc<GraphContext>>,
 }
 
 impl RuntimeContext {
@@ -59,6 +70,7 @@ impl RuntimeContext {
             client_info: ClientInfo::default(),
             started_at: std::time::Instant::now(), // determinism-ok: startup config, used only for agent ID derivation
             sandbox: temper_sandbox::runner::PersistentSandbox::new(&[("temper", "Temper", 1)]),
+            graph_context: None,
         })
     }
 

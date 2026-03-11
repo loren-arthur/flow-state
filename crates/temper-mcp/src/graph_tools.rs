@@ -1,0 +1,666 @@
+//! Graph MCP tools — read and write tools for Newton property graph access.
+//!
+//! Read tools are always available. Write tools require a valid session token.
+//! See docs/newton/components/component-06-graph-mcp-server.md.
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+
+use temper_graph::{
+    Edge, Event, EventLog, GraphQuery, Node, PropertyGraph, ProvenanceGraph, QueryFilters,
+};
+
+// ---------------------------------------------------------------------------
+// Stub session token
+// ---------------------------------------------------------------------------
+
+/// Valid test token for stub session validation.
+const VALID_TEST_TOKEN: &str = "test-token-valid";
+
+// ---------------------------------------------------------------------------
+// GraphContext
+// ---------------------------------------------------------------------------
+
+/// Shared graph state for MCP tool dispatch.
+///
+/// Wraps all graph stores behind `Arc<Mutex<_>>` so tools can read and write.
+pub struct GraphContext {
+    /// Property graph store.
+    pub property_graph: Arc<Mutex<PropertyGraph>>,
+    /// Provenance graph store.
+    pub provenance_graph: Arc<Mutex<ProvenanceGraph>>,
+    /// Graph query engine.
+    pub query_engine: Arc<Mutex<GraphQuery>>,
+    /// Event log.
+    pub event_log: Arc<Mutex<EventLog>>,
+}
+
+impl GraphContext {
+    /// Create a new empty graph context.
+    pub fn new() -> Self {
+        Self {
+            property_graph: Arc::new(Mutex::new(PropertyGraph::new())),
+            provenance_graph: Arc::new(Mutex::new(ProvenanceGraph::new())),
+            query_engine: Arc::new(Mutex::new(GraphQuery::new())),
+            event_log: Arc::new(Mutex::new(EventLog::new())),
+        }
+    }
+
+    /// Dispatch a graph tool call by name.
+    pub fn dispatch(&self, name: &str, arguments: &Value) -> Value {
+        match name {
+            // Read tools
+            "graph_query" => self.tool_graph_query(arguments),
+            "load_node" => self.tool_load_node(arguments),
+            "load_subgraph" => self.tool_load_subgraph(arguments),
+            "get_adjacent" => self.tool_get_adjacent(arguments),
+            "get_provenance" => self.tool_get_provenance(arguments),
+            "get_ioa_spec" => self.tool_get_ioa_spec(arguments),
+            "get_parent" => self.tool_get_parent(arguments),
+            "get_verification_flows" => self.tool_get_verification_flows(arguments),
+            // Write tools
+            "write_node" => self.tool_write_node(arguments),
+            "write_edge" => self.tool_write_edge(arguments),
+            "write_spec_update" => self.tool_write_spec_update(arguments),
+            _ => error_response("NotFound", &format!("unknown graph tool '{name}'")),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Read tools
+    // -----------------------------------------------------------------------
+
+    fn tool_graph_query(&self, args: &Value) -> Value {
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let context_node_id = args
+            .get("context_node_id")
+            .and_then(Value::as_str);
+
+        let filters = if let Some(f) = args.get("filters") {
+            serde_json::from_value::<QueryFilters>(f.clone()).unwrap_or_default()
+        } else {
+            QueryFilters::default()
+        };
+
+        let pg = self.property_graph.lock().expect("lock");
+        let qe = self.query_engine.lock().expect("lock");
+        let results = qe.search(query, &filters, context_node_id, &pg);
+        json!(results)
+    }
+
+    fn tool_load_node(&self, args: &Value) -> Value {
+        let node_id = match args.get("node_id").and_then(Value::as_str) {
+            Some(id) => id,
+            None => return error_response("InvalidParams", "missing required 'node_id'"),
+        };
+
+        let pg = self.property_graph.lock().expect("lock");
+        match pg.load_node(node_id) {
+            Some(node) => node_to_json(node),
+            None => error_response("NotFoundError", &format!("node not found: {node_id}")),
+        }
+    }
+
+    fn tool_load_subgraph(&self, args: &Value) -> Value {
+        let node_id = match args.get("node_id").and_then(Value::as_str) {
+            Some(id) => id,
+            None => return error_response("InvalidParams", "missing required 'node_id'"),
+        };
+        let override_confidence = args
+            .get("override_confidence")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut pg = self.property_graph.lock().expect("lock");
+
+        // Load subgraph (marks node as loaded)
+        if let Err(e) = pg.load_subgraph(node_id, override_confidence) {
+            return match e {
+                temper_graph::PropertyGraphError::LowConfidence {
+                    node_id,
+                    confidence,
+                    threshold,
+                } => json!({
+                    "error": {
+                        "code": "LowConfidenceError",
+                        "node_id": node_id,
+                        "confidence": confidence,
+                        "threshold": threshold,
+                        "message": format!("low confidence on node '{node_id}': {confidence} < threshold {threshold}")
+                    }
+                }),
+                temper_graph::PropertyGraphError::NodeNotFound(id) => {
+                    error_response("NotFoundError", &format!("node not found: {id}"))
+                }
+                other => error_response("Error", &other.to_string()),
+            };
+        }
+
+        // Return immediate children
+        let children = pg.get_children(node_id);
+        let nodes: Vec<Value> = children.iter().map(|n| node_to_json(n)).collect();
+        let edges: Vec<Value> = pg
+            .get_adjacent(node_id, "CONTAINS")
+            .iter()
+            .map(|e| edge_to_json(e))
+            .collect();
+
+        json!({ "nodes": nodes, "edges": edges })
+    }
+
+    fn tool_get_adjacent(&self, args: &Value) -> Value {
+        let node_id = match args.get("node_id").and_then(Value::as_str) {
+            Some(id) => id,
+            None => return error_response("InvalidParams", "missing required 'node_id'"),
+        };
+        let edge_type = match args.get("edge_type").and_then(Value::as_str) {
+            Some(et) => et,
+            None => return error_response("InvalidParams", "missing required 'edge_type'"),
+        };
+
+        let pg = self.property_graph.lock().expect("lock");
+        let edges = pg.get_adjacent(node_id, edge_type);
+        let results: Vec<Value> = edges
+            .iter()
+            .map(|e| {
+                json!({
+                    "edge_id": e.id,
+                    "to_node_id": e.to_id,
+                    "action": e.action,
+                    "concurrency": e.concurrency,
+                    "branch_id": e.branch_id,
+                })
+            })
+            .collect();
+        json!(results)
+    }
+
+    fn tool_get_provenance(&self, args: &Value) -> Value {
+        let field_name = match args.get("field_name").and_then(Value::as_str) {
+            Some(f) => f,
+            None => return error_response("InvalidParams", "missing required 'field_name'"),
+        };
+        let node_id = args.get("node_id").and_then(Value::as_str);
+
+        let prov = self.provenance_graph.lock().expect("lock");
+        let subgraph = prov.get_provenance(field_name, node_id);
+
+        let edges: Vec<Value> = subgraph
+            .edges
+            .iter()
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "kind": e.kind,
+                    "from_node": e.from_node,
+                    "to_node": e.to_node,
+                })
+            })
+            .collect();
+        let nodes: Vec<Value> = subgraph
+            .nodes
+            .iter()
+            .map(|n| {
+                json!({
+                    "id": n.id,
+                    "service": n.service,
+                    "field_name": n.field_name,
+                    "state_or_transition": n.state_or_transition,
+                })
+            })
+            .collect();
+
+        json!({ "edges": edges, "nodes": nodes })
+    }
+
+    fn tool_get_ioa_spec(&self, _args: &Value) -> Value {
+        // Stub: return not-found until TemperDataLayer integration
+        json!({
+            "content": "",
+            "validation_level": "partial",
+            "failure_reason": "TemperDataLayer integration not yet available"
+        })
+    }
+
+    fn tool_get_parent(&self, args: &Value) -> Value {
+        let node_id = match args.get("node_id").and_then(Value::as_str) {
+            Some(id) => id,
+            None => return error_response("InvalidParams", "missing required 'node_id'"),
+        };
+
+        let pg = self.property_graph.lock().expect("lock");
+        match pg.get_parent(node_id) {
+            Some(parent) => node_to_json(parent),
+            None => error_response(
+                "NotFoundError",
+                &format!("no parent found for node '{node_id}'"),
+            ),
+        }
+    }
+
+    fn tool_get_verification_flows(&self, _args: &Value) -> Value {
+        // Stub: returns empty vec until verification engine integration
+        json!([])
+    }
+
+    // -----------------------------------------------------------------------
+    // Write tools
+    // -----------------------------------------------------------------------
+
+    fn tool_write_node(&self, args: &Value) -> Value {
+        let session_token = match args.get("session_token").and_then(Value::as_str) {
+            Some(t) => t,
+            None => {
+                return json!({
+                    "error": {
+                        "code": "SessionError",
+                        "message": "no active design session"
+                    }
+                })
+            }
+        };
+        if session_token != VALID_TEST_TOKEN {
+            return json!({
+                "error": {
+                    "code": "SessionError",
+                    "message": "no active design session"
+                }
+            });
+        }
+
+        let node = match args.get("node") {
+            Some(n) => n,
+            None => return error_response("InvalidParams", "missing required 'node'"),
+        };
+
+        let layer = node
+            .get("layer")
+            .and_then(Value::as_str)
+            .unwrap_or("COMPONENT")
+            .to_string();
+        let node_type = node
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("STATE")
+            .to_string();
+        let parent_id = node
+            .get("parent_id")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string());
+
+        let node_id = format!("n-{}", uuid_stub());
+
+        let event = Event::NodeCreated {
+            id: node_id.clone(),
+            parent_id,
+            layer,
+            node_type,
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+        };
+
+        // Append to event log
+        {
+            let mut log = self.event_log.lock().expect("lock");
+            if let Err(e) = log.append(event.clone()) {
+                return error_response("Error", &e.to_string());
+            }
+        }
+
+        // Apply to property graph
+        {
+            let mut pg = self.property_graph.lock().expect("lock");
+            if let Err(e) = pg.apply_event(&event) {
+                return error_response("Error", &e.to_string());
+            }
+        }
+
+        // Update query index
+        {
+            let pg = self.property_graph.lock().expect("lock");
+            let mut qe = self.query_engine.lock().expect("lock");
+            qe.on_event(&event, &pg);
+        }
+
+        json!({ "node_id": node_id })
+    }
+
+    fn tool_write_edge(&self, args: &Value) -> Value {
+        let session_token = match args.get("session_token").and_then(Value::as_str) {
+            Some(t) => t,
+            None => {
+                return json!({
+                    "error": {
+                        "code": "SessionError",
+                        "message": "no active design session"
+                    }
+                })
+            }
+        };
+        if session_token != VALID_TEST_TOKEN {
+            return json!({
+                "error": {
+                    "code": "SessionError",
+                    "message": "no active design session"
+                }
+            });
+        }
+
+        let edge = match args.get("edge") {
+            Some(e) => e,
+            None => return error_response("InvalidParams", "missing required 'edge'"),
+        };
+
+        let from_id = match edge.get("from_id").and_then(Value::as_str) {
+            Some(id) => id.to_string(),
+            None => return error_response("InvalidParams", "missing required 'edge.from_id'"),
+        };
+        let to_id = match edge.get("to_id").and_then(Value::as_str) {
+            Some(id) => id.to_string(),
+            None => return error_response("InvalidParams", "missing required 'edge.to_id'"),
+        };
+        let edge_type = edge
+            .get("edge_type")
+            .and_then(Value::as_str)
+            .unwrap_or("FLOW")
+            .to_string();
+        let action = edge.get("action").and_then(Value::as_str).map(String::from);
+        let concurrency = edge
+            .get("concurrency")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let branch_id = edge
+            .get("branch_id")
+            .and_then(Value::as_str)
+            .map(String::from);
+
+        let edge_id = format!("e-{}", uuid_stub());
+
+        let event = Event::EdgeCreated {
+            id: edge_id.clone(),
+            from_id,
+            to_id,
+            edge_type,
+            action,
+            concurrency,
+            branch_id,
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+        };
+
+        // Append to event log
+        {
+            let mut log = self.event_log.lock().expect("lock");
+            if let Err(e) = log.append(event.clone()) {
+                return error_response("Error", &e.to_string());
+            }
+        }
+
+        // Apply to property graph
+        {
+            let mut pg = self.property_graph.lock().expect("lock");
+            if let Err(e) = pg.apply_event(&event) {
+                return error_response("Error", &e.to_string());
+            }
+        }
+
+        json!({ "edge_id": edge_id })
+    }
+
+    fn tool_write_spec_update(&self, args: &Value) -> Value {
+        let session_token = match args.get("session_token").and_then(Value::as_str) {
+            Some(t) => t,
+            None => {
+                return json!({
+                    "error": {
+                        "code": "SessionError",
+                        "message": "no active design session"
+                    }
+                })
+            }
+        };
+        if session_token != VALID_TEST_TOKEN {
+            return json!({
+                "error": {
+                    "code": "SessionError",
+                    "message": "no active design session"
+                }
+            });
+        }
+
+        let spec_file = match args.get("spec").and_then(Value::as_str) {
+            Some(s) => s.to_string(),
+            None => return error_response("InvalidParams", "missing required 'spec'"),
+        };
+        let change = args.get("change").cloned().unwrap_or(json!({}));
+
+        let event = Event::SpecUpdated {
+            spec_file,
+            change,
+        };
+
+        let mut log = self.event_log.lock().expect("lock");
+        match log.append(event) {
+            Ok(_) => json!(null),
+            Err(e) => error_response("Error", &e.to_string()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Serialize a Node to JSON.
+fn node_to_json(node: &Node) -> Value {
+    serde_json::to_value(node).unwrap_or(json!(null))
+}
+
+/// Serialize an Edge to JSON.
+fn edge_to_json(edge: &Edge) -> Value {
+    serde_json::to_value(edge).unwrap_or(json!(null))
+}
+
+/// Build a structured error response.
+fn error_response(code: &str, message: &str) -> Value {
+    json!({
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    })
+}
+
+/// Simple incrementing counter for deterministic IDs in tests.
+fn uuid_stub() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    format!("{:08x}", COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+// ---------------------------------------------------------------------------
+// Tool definitions
+// ---------------------------------------------------------------------------
+
+/// Return the JSON schema definitions for all graph tools.
+pub fn graph_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "graph_query",
+            "description": "Full-text and structured search across the Newton property graph.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query string" },
+                    "filters": {
+                        "type": "object",
+                        "description": "Optional structured filters (layer, node_type, confidence_min, etc.)",
+                        "properties": {
+                            "layer": { "type": "string" },
+                            "node_type": { "type": "string" },
+                            "confidence_min": { "type": "number" },
+                            "service": { "type": "string" },
+                            "has_probe": { "type": "boolean" },
+                            "has_gap": { "type": "boolean" },
+                            "limit": { "type": "integer" }
+                        }
+                    },
+                    "context_node_id": { "type": "string", "description": "Optional node ID for proximity boosting" }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "load_node",
+            "description": "Load a single node's full content from the property graph.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Node ID to load" }
+                },
+                "required": ["node_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "load_subgraph",
+            "description": "Load immediate children of a node via CONTAINS edges. Marks node as loaded.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Node ID whose children to load" },
+                    "override_confidence": { "type": "boolean", "description": "Bypass low-confidence check" }
+                },
+                "required": ["node_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_adjacent",
+            "description": "Get all edges of a given type from a node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Source node ID" },
+                    "edge_type": { "type": "string", "enum": ["FLOW", "CONTAINS", "CROSS_BRANCH_DEP"], "description": "Edge type to filter" }
+                },
+                "required": ["node_id", "edge_type"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_provenance",
+            "description": "Field ownership query — WRITES, READS, PERSISTS, DERIVES edges.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "field_name": { "type": "string", "description": "Field name to query provenance for" },
+                    "node_id": { "type": "string", "description": "Optional node ID to scope by service" }
+                },
+                "required": ["field_name"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_ioa_spec",
+            "description": "Read IOA spec file content for an entity.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec": { "type": "string", "description": "Spec file name" },
+                    "entity": { "type": "string", "description": "Entity name" }
+                },
+                "required": ["spec", "entity"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_parent",
+            "description": "Load parent node via parent_id. O(1) — no graph query.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Child node ID" }
+                },
+                "required": ["node_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_verification_flows",
+            "description": "Verification flows passing through a node. Returns empty list if verification engine not yet run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Node ID" }
+                },
+                "required": ["node_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "write_node",
+            "description": "Create a new node in the proposed representation. Requires valid session token.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node": {
+                        "type": "object",
+                        "description": "Node specification",
+                        "properties": {
+                            "layer": { "type": "string" },
+                            "type": { "type": "string" },
+                            "parent_id": { "type": "string" }
+                        }
+                    },
+                    "session_token": { "type": "string", "description": "Design session token" }
+                },
+                "required": ["node", "session_token"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "write_edge",
+            "description": "Create a new edge in the proposed representation. Requires valid session token.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "edge": {
+                        "type": "object",
+                        "description": "Edge specification",
+                        "properties": {
+                            "from_id": { "type": "string" },
+                            "to_id": { "type": "string" },
+                            "edge_type": { "type": "string" },
+                            "action": { "type": "string" },
+                            "concurrency": { "type": "string" },
+                            "branch_id": { "type": "string" }
+                        },
+                        "required": ["from_id", "to_id"]
+                    },
+                    "session_token": { "type": "string", "description": "Design session token" }
+                },
+                "required": ["edge", "session_token"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "write_spec_update",
+            "description": "Apply a change to a proposed IOA spec. Requires valid session token.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec": { "type": "string", "description": "Spec file name" },
+                    "entity": { "type": "string", "description": "Entity name" },
+                    "change": { "type": "object", "description": "Spec change object" },
+                    "session_token": { "type": "string", "description": "Design session token" }
+                },
+                "required": ["spec", "entity", "change", "session_token"],
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
