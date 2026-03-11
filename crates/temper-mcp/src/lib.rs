@@ -37,6 +37,11 @@ pub struct McpConfig {
     /// Bearer token for API authentication (`TEMPER_API_KEY`).
     /// When set, all requests include `Authorization: Bearer <key>`.
     pub api_key: Option<String>,
+    pub temper_port: u16,
+    pub apps: Vec<AppConfig>,
+    /// Enable Newton graph tools (graph_query, load_node, write_node, etc.).
+    /// Creates a fresh in-memory `GraphContext` on startup.
+    pub enable_graph: bool,
 }
 
 #[cfg(test)]

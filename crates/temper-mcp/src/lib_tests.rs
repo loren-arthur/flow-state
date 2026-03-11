@@ -120,6 +120,11 @@ async fn start_test_temper_server() -> (u16, oneshot::Sender<()>) {
 #[tokio::test]
 async fn mcp_initialize_handshake() {
     let mut ctx = ctx_for_port(3001);
+    let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
+        temper_port: 3001,
+        apps: vec![],
+    })
+    .expect("ctx");
 
     let response = rpc(
         &mut ctx,
@@ -240,6 +245,13 @@ async fn mcp_initialize_without_client_info_keeps_defaults() {
 #[tokio::test]
 async fn tool_list_has_single_execute_tool() {
     let mut ctx = ctx_for_port(3001);
+async fn search_returns_filtered_spec_data() {
+    let tmp = write_temp_specs();
+    let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
+        temper_port: 3001,
+        apps: vec![app("demo", tmp.path())],
+    })
+    .expect("ctx");
 
     let response = rpc(
         &mut ctx,
@@ -316,6 +328,11 @@ async fn execute_url_mode_works() {
 async fn execute_creates_entity_and_reads_it_back() {
     let (port, shutdown) = start_test_temper_server().await;
     let mut ctx = ctx_for_port(port);
+    let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
+        temper_port: port,
+        apps: vec![app("demo", tmp.path())],
+    })
+    .expect("ctx");
 
     let response = rpc(
         &mut ctx,
@@ -343,6 +360,11 @@ return fetched['fields']['customer']
 async fn execute_invalid_action_returns_409_cleanly() {
     let (port, shutdown) = start_test_temper_server().await;
     let mut ctx = ctx_for_port(port);
+    let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
+        temper_port: port,
+        apps: vec![app("demo", tmp.path())],
+    })
+    .expect("ctx");
 
     let response = rpc(
             &mut ctx,
@@ -369,9 +391,40 @@ return 'unreachable'
 }
 
 #[tokio::test]
+async fn sandbox_blocks_filesystem_access() {
+    let tmp = write_temp_specs();
+    let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
+        temper_port: 3001,
+        apps: vec![app("demo", tmp.path())],
+    })
+    .expect("ctx");
+
+    let response = rpc(
+        &ctx,
+        call_tool_request(5, "search", "import os\nreturn open('/etc/passwd').read()"),
+    )
+    .await;
+
+    let (text, is_error) = tool_text(&response);
+    assert!(is_error, "search should fail for filesystem access");
+    assert!(
+        text.contains("blocked OS access")
+            || text.contains("sandbox")
+            || text.contains("NameError")
+            || text.contains("open"),
+        "expected sandbox error, got: {text}"
+    );
+}
+
+#[tokio::test]
 async fn execute_supports_compound_operation() {
     let (port, shutdown) = start_test_temper_server().await;
     let mut ctx = ctx_for_port(port);
+    let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
+        temper_port: port,
+        apps: vec![app("demo", tmp.path())],
+    })
+    .expect("ctx");
 
     let response = rpc(
         &mut ctx,

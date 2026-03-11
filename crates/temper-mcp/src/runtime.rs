@@ -56,6 +56,11 @@ impl RuntimeContext {
                 "Either --url or --port is required. \
                  Use --port <n> for a local server or --url <url> for a remote server."
             ),
+        let (spec, app_metadata) = load_apps(&config.apps)?;
+        let graph_context = if config.enable_graph {
+            Some(std::sync::Arc::new(GraphContext::new()))
+        } else {
+            None
         };
         Ok(Self {
             base_url,
@@ -71,6 +76,7 @@ impl RuntimeContext {
             started_at: std::time::Instant::now(), // determinism-ok: startup config, used only for agent ID derivation
             sandbox: temper_sandbox::runner::PersistentSandbox::new(&[("temper", "Temper", 1)]),
             graph_context: None,
+            graph_context,
         })
     }
 

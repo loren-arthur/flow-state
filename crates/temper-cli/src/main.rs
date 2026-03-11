@@ -99,6 +99,15 @@ enum Commands {
         /// Override auto-derived agent identity (deprecated: identity is now auto-derived)
         #[arg(long, hide = true)]
         agent_id: Option<String>,
+        /// Port where Temper HTTP server is running
+        #[arg(short, long, default_value = "3000")]
+        port: u16,
+        /// Load an app: --app name=specs-dir (repeatable)
+        #[arg(long)]
+        app: Vec<String>,
+        /// Enable Newton graph tools (graph_query, load_node, write_node, etc.)
+        #[arg(long, default_value = "false")]
+        graph: bool,
     },
 }
 
@@ -144,6 +153,18 @@ async fn main() -> anyhow::Result<()> {
                 apps.push((tenant.clone(), dir.clone()));
             }
             serve::run(port, apps, os_app, storage, storage_explicit, !no_observe).await?
+            serve::run(port, apps, storage, storage_explicit).await?
+        }
+        Commands::Mcp { port, app, graph } => {
+            let mut apps: Vec<(String, String)> = Vec::new();
+            for entry in &app {
+                if let Some((name, path)) = entry.split_once('=') {
+                    apps.push((name.to_string(), path.to_string()));
+                } else {
+                    anyhow::bail!("Invalid --app format: '{entry}'. Expected name=specs-dir");
+                }
+            }
+            mcp::run(port, apps, graph).await?
         }
         Commands::Mcp {
             port,
@@ -355,6 +376,9 @@ mod tests {
                 assert_eq!(port, None);
                 assert_eq!(url, None);
                 assert_eq!(agent_id, None);
+            Commands::Mcp { port, app, .. } => {
+                assert_eq!(port, 3001);
+                assert_eq!(app, vec!["haku-ops=apps/haku-ops/specs"]);
             }
             _ => panic!("expected Mcp command"),
         }

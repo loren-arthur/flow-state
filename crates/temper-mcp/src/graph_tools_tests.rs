@@ -12,7 +12,7 @@ use crate::McpConfig;
 // ---------------------------------------------------------------------------
 
 fn make_ctx_with_graph(graph_ctx: Arc<GraphContext>) -> RuntimeContext {
-    let mut ctx = RuntimeContext::from_config(&McpConfig {
+    let mut ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
         temper_port: 3001,
         apps: vec![],
     })

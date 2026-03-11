@@ -2,6 +2,14 @@ use anyhow::Result;
 
 pub async fn run(port: Option<u16>, url: Option<String>, agent_id: Option<String>) -> Result<()> {
     let api_key = std::env::var("TEMPER_API_KEY").ok(); // determinism-ok: startup config
+pub async fn run(port: u16, apps: Vec<(String, String)>, enable_graph: bool) -> Result<()> {
+    let apps = apps
+        .into_iter()
+        .map(|(name, specs_dir)| temper_mcp::AppConfig {
+            name,
+            specs_dir: specs_dir.into(),
+        })
+        .collect();
 
     // Warn if connecting to a remote server without an API key.
     if api_key.is_none() {
@@ -30,6 +38,8 @@ pub async fn run(port: Option<u16>, url: Option<String>, agent_id: Option<String
         agent_type: None,
         session_id: None,
         api_key,
+        apps,
+        enable_graph,
     })
     .await
 }
