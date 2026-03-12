@@ -8,7 +8,7 @@ description = "Command-line interface for Temper specification management and co
 repository = "https://github.com/nerdsane/temper"
 
 [[bin]]
-name = "temper"
+name = "flow"
 path = "src/main.rs"
 
 [dependencies]

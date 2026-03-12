@@ -201,7 +201,7 @@ curl -s http://localhost:3333/observe/health
 
 If not running:
 ```bash
-temper serve --port 3333 &
+flow serve --port 3333 &
 ```
 
 Wait for health check to pass.
@@ -376,7 +376,7 @@ Show:
 |-----------|----------|
 | No services found at target path | "I couldn't find any services at that path. Make sure you're pointing at a directory with source code (look for Cargo.toml, package.json, go.mod, etc.)" |
 | Service agent finds no entities | "The **[service]** service doesn't seem to have any state machine patterns. It might be a stateless utility." |
-| Temper server not running | Start it automatically with `temper serve --port 3333 &` |
+| Temper server not running | Start it automatically with `flow serve --port 3333 &` |
 | Verification fails after retries | Show the user what failed in plain language and suggest manual fixes |
 | Conflicting state views across services | Flag the conflict: "Two services disagree about [entity]'s states — [describe conflict]. Which view is correct?" |
 

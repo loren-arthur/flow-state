@@ -685,7 +685,7 @@ Skill: [creates proposal, writes node + edge + spec update, ends proposal]
        - **Archive** action — takes a Resolved record to Archived
        - Updated the evolution record spec with the new state and action
 
-       Proposal saved at `.temper/proposals/proposal-20260311-abc/handoff.md`
+       Proposal saved at `.flow/proposals/proposal-20260311-abc/handoff.md`
        — say **'implement this'** to hand it to a coding agent.
 
        You're here: Proposal ready for implementation

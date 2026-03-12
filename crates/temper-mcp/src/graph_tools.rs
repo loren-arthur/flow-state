@@ -54,7 +54,7 @@ impl GraphContext {
     ///
     /// Opens (or creates) the store at `data_dir`, replays persisted events
     /// into the property graph and query engine, then returns the context.
-    /// Also configures the proposal store for `.temper/proposals/`.
+    /// Also configures the proposal store for `.flow/proposals/`.
     pub fn from_store(data_dir: &Path) -> Result<Self, temper_graph::StoreError> {
         let temper_store = TemperStore::open(data_dir)?;
 
@@ -268,7 +268,7 @@ impl GraphContext {
     /// Get IOA spec content for an entity.
     ///
     /// Tries HTTP GET to the Temper server first, falls back to reading from
-    /// `.temper/specs/{entity}.ioa.toml` on disk.
+    /// `.flow/specs/{entity}.ioa.toml` on disk.
     fn tool_get_ioa_spec(&self, args: &Value) -> Value {
         let entity = match args.get("entity").and_then(Value::as_str) {
             Some(e) => e,
@@ -285,7 +285,7 @@ impl GraphContext {
             });
         }
 
-        // Fallback: read from .temper/specs/ directory
+        // Fallback: read from .flow/specs/ directory
         if let Some(ref store) = self.store {
             let s = store.lock().expect("lock");
             let spec_path = s.data_dir().join("specs").join(&spec_file);
@@ -297,8 +297,8 @@ impl GraphContext {
             }
         }
 
-        // Also try CWD-relative .temper/specs/
-        let local_path = format!(".temper/specs/{spec_file}");
+        // Also try CWD-relative .flow/specs/
+        let local_path = format!(".flow/specs/{spec_file}");
         if let Ok(content) = std::fs::read_to_string(&local_path) {
             return json!({
                 "spec_file": spec_file,
@@ -909,8 +909,8 @@ fn validate_spec_inline(entity: &str, content: &str) -> Option<Vec<String>> {
     use std::time::Duration;
 
     // Fetch current CSDL from disk — required by validate-inline.
-    // The Temper server has no GET endpoint for CSDL, so we read from .temper/specs/.
-    let csdl = std::fs::read_to_string(".temper/specs/model.csdl.xml").ok()?;
+    // The Temper server has no GET endpoint for CSDL, so we read from .flow/specs/.
+    let csdl = std::fs::read_to_string(".flow/specs/model.csdl.xml").ok()?;
 
     let spec_file = format!("{entity}.ioa.toml");
     let body = serde_json::json!({
