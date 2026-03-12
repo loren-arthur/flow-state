@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:DataServices>
+    <Schema Namespace="Temper.Server" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+
+      <EnumType Name="VerificationStatusValue">
+        <Member Name="Pending"   Value="0"/>
+        <Member Name="Running"   Value="1"/>
+        <Member Name="Completed" Value="2"/>
+      </EnumType>
+
+      <EnumType Name="PendingInvariantStatus">
+        <Member Name="Recorded"        Value="0"/>
+        <Member Name="DueForRecheck"   Value="1"/>
+        <Member Name="Converged"       Value="2"/>
+        <Member Name="BudgetExhausted" Value="3"/>
+      </EnumType>
+
+      <EnumType Name="SentinelAlertStatus">
+        <Member Name="Triggered" Value="0"/>
+        <Member Name="Recorded"  Value="1"/>
+      </EnumType>
+
+      <EnumType Name="IdempotencyEntryStatus">
+        <Member Name="Cached"  Value="0"/>
+        <Member Name="Expired" Value="1"/>
+        <Member Name="Evicted" Value="2"/>
+      </EnumType>
+
+      <EntityType Name="VerificationStatus">
+        <Key><PropertyRef Name="Id"/></Key>
+        <Property Name="Id"     Type="Edm.Guid" Nullable="false"/>
+        <Property Name="Status" Type="Temper.Server.VerificationStatusValue" Nullable="false"/>
+        <Action Name="start_verification" IsBound="true">
+          <Parameter Name="status" Type="Temper.Server.VerificationStatus" Nullable="false"/>
+        </Action>
+        <Action Name="complete_verification" IsBound="true">
+          <Parameter Name="status" Type="Temper.Server.VerificationStatus" Nullable="false"/>
+        </Action>
+        <Action Name="reset_verification" IsBound="true">
+          <Parameter Name="status" Type="Temper.Server.VerificationStatus" Nullable="false"/>
+        </Action>
+      </EntityType>
+
+      <EntityType Name="PendingInvariant">
+        <Key><PropertyRef Name="Id"/></Key>
+        <Property Name="Id"         Type="Edm.Guid"  Nullable="false"/>
+        <Property Name="Status"     Type="Temper.Server.PendingInvariantStatus" Nullable="false"/>
+        <Property Name="CheckCount" Type="Edm.Int32" Nullable="false"/>
+        <Action Name="become_due" IsBound="true">
+          <Parameter Name="invariant" Type="Temper.Server.PendingInvariant" Nullable="false"/>
+        </Action>
+        <Action Name="recheck" IsBound="true">
+          <Parameter Name="invariant" Type="Temper.Server.PendingInvariant" Nullable="false"/>
+        </Action>
+        <Action Name="converge" IsBound="true">
+          <Parameter Name="invariant" Type="Temper.Server.PendingInvariant" Nullable="false"/>
+        </Action>
+        <Action Name="exhaust" IsBound="true">
+          <Parameter Name="invariant" Type="Temper.Server.PendingInvariant" Nullable="false"/>
+        </Action>
+      </EntityType>
+
+      <EntityType Name="SentinelAlert">
+        <Key><PropertyRef Name="Id"/></Key>
+        <Property Name="Id"       Type="Edm.Guid"   Nullable="false"/>
+        <Property Name="Status"   Type="Temper.Server.SentinelAlertStatus" Nullable="false"/>
+        <Property Name="RuleName" Type="Edm.String" Nullable="false"/>
+        <Action Name="record" IsBound="true">
+          <Parameter Name="alert" Type="Temper.Server.SentinelAlert" Nullable="false"/>
+        </Action>
+      </EntityType>
+
+      <EntityType Name="IdempotencyEntry">
+        <Key><PropertyRef Name="Id"/></Key>
+        <Property Name="Id"        Type="Edm.Guid"          Nullable="false"/>
+        <Property Name="Status"    Type="Temper.Server.IdempotencyEntryStatus" Nullable="false"/>
+        <Property Name="CreatedAt" Type="Edm.DateTimeOffset" Nullable="false"/>
+        <Action Name="expire" IsBound="true">
+          <Parameter Name="entry" Type="Temper.Server.IdempotencyEntry" Nullable="false"/>
+        </Action>
+        <Action Name="evict" IsBound="true">
+          <Parameter Name="entry" Type="Temper.Server.IdempotencyEntry" Nullable="false"/>
+        </Action>
+      </EntityType>
+
+      <EntityContainer Name="DefaultContainer">
+        <EntitySet Name="VerificationStatuses" EntityType="Temper.Server.VerificationStatus"/>
+        <EntitySet Name="PendingInvariants"    EntityType="Temper.Server.PendingInvariant"/>
+        <EntitySet Name="SentinelAlerts"       EntityType="Temper.Server.SentinelAlert"/>
+        <EntitySet Name="IdempotencyEntries"   EntityType="Temper.Server.IdempotencyEntry"/>
+      </EntityContainer>
+
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>

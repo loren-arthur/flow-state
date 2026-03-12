@@ -83,6 +83,9 @@ fn convert_service(
         invariants,
         liveness,
         integrations: vec![],
+        webhooks: vec![],
+        context_entities: vec![],
+        agent_triggers: vec![],
     })
 }
 

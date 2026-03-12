@@ -99,17 +99,10 @@ enum Commands {
         /// Override auto-derived agent identity (deprecated: identity is now auto-derived)
         #[arg(long, hide = true)]
         agent_id: Option<String>,
-        /// Port where Temper HTTP server is running
-        #[arg(short, long, default_value = "3000")]
-        port: u16,
-        /// Load an app: --app name=specs-dir (repeatable)
+        /// Enable the Newton property graph tools.
         #[arg(long)]
-        app: Vec<String>,
-        /// Enable Newton graph tools (graph_query, load_node, write_node, etc.)
-        #[arg(long, default_value = "false")]
         graph: bool,
-        /// Data directory for persistent graph storage (e.g. `.temper/`).
-        /// Enables JSONL event log persistence and replay on startup.
+        /// Data directory for graph persistence (default: .flow/).
         #[arg(long)]
         data: Option<String>,
     },
@@ -157,24 +150,14 @@ async fn main() -> anyhow::Result<()> {
                 apps.push((tenant.clone(), dir.clone()));
             }
             serve::run(port, apps, os_app, storage, storage_explicit, !no_observe).await?
-            serve::run(port, apps, storage, storage_explicit).await?
-        }
-        Commands::Mcp { port, app, graph, data } => {
-            let mut apps: Vec<(String, String)> = Vec::new();
-            for entry in &app {
-                if let Some((name, path)) = entry.split_once('=') {
-                    apps.push((name.to_string(), path.to_string()));
-                } else {
-                    anyhow::bail!("Invalid --app format: '{entry}'. Expected name=specs-dir");
-                }
-            }
-            mcp::run(port, apps, graph, data).await?
         }
         Commands::Mcp {
             port,
             url,
-            agent_id,
-        } => mcp::run(port, url, agent_id).await?,
+            agent_id: _,
+            graph,
+            data,
+        } => mcp::run(port, graph, data).await?,
     }
 
     Ok(())
@@ -380,9 +363,6 @@ mod tests {
                 assert_eq!(port, None);
                 assert_eq!(url, None);
                 assert_eq!(agent_id, None);
-            Commands::Mcp { port, app, .. } => {
-                assert_eq!(port, 3001);
-                assert_eq!(app, vec!["haku-ops=apps/haku-ops/specs"]);
             }
             _ => panic!("expected Mcp command"),
         }
@@ -453,31 +433,5 @@ mod tests {
             result.is_err(),
             "--port and --url should be mutually exclusive"
         );
-    fn test_cli_parse_mcp_with_data() {
-        let cli = Cli::parse_from([
-            "temper",
-            "mcp",
-            "--graph",
-            "--data",
-            ".temper/",
-        ]);
-        match cli.command {
-            Commands::Mcp { graph, data, .. } => {
-                assert!(graph);
-                assert_eq!(data, Some(".temper/".to_string()));
-            }
-            _ => panic!("expected Mcp command"),
-        }
-    }
-
-    #[test]
-    fn test_cli_parse_mcp_no_data() {
-        let cli = Cli::parse_from(["temper", "mcp"]);
-        match cli.command {
-            Commands::Mcp { data, .. } => {
-                assert!(data.is_none());
-            }
-            _ => panic!("expected Mcp command"),
-        }
     }
 }

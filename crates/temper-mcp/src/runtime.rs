@@ -5,8 +5,6 @@ use monty::MontyObject;
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use super::McpConfig;
-use super::convert::{json_to_monty_object, monty_object_to_json};
-use super::graph_tools::GraphContext;
 use super::protocol::dispatch_json_line;
 
 /// Client identity received from the MCP `initialize` handshake.
@@ -36,15 +34,6 @@ pub(crate) struct RuntimeContext {
     /// Timestamp when this MCP session started (used for agent ID derivation).
     pub(crate) started_at: std::time::Instant,
     sandbox: temper_sandbox::runner::PersistentSandbox,
-/// Runtime context for the MCP server.
-#[derive(Clone)]
-pub(super) struct RuntimeContext {
-    pub(super) spec: Value,
-    pub(super) app_metadata: BTreeMap<String, AppMetadata>,
-    pub(super) temper_port: u16,
-    pub(super) http: reqwest::Client,
-    /// Optional graph context for Newton graph tools.
-    pub(super) graph_context: Option<std::sync::Arc<GraphContext>>,
 }
 
 impl RuntimeContext {
@@ -56,17 +45,6 @@ impl RuntimeContext {
                 "Either --url or --port is required. \
                  Use --port <n> for a local server or --url <url> for a remote server."
             ),
-        let (spec, app_metadata) = load_apps(&config.apps)?;
-        let graph_context = if config.enable_graph {
-            let ctx = if let Some(ref data_dir) = config.data_dir {
-                GraphContext::from_store(data_dir)
-                    .context("failed to open TemperStore")?
-            } else {
-                GraphContext::new()
-            };
-            Some(std::sync::Arc::new(ctx))
-        } else {
-            None
         };
         Ok(Self {
             base_url,
@@ -81,8 +59,6 @@ impl RuntimeContext {
             client_info: ClientInfo::default(),
             started_at: std::time::Instant::now(), // determinism-ok: startup config, used only for agent ID derivation
             sandbox: temper_sandbox::runner::PersistentSandbox::new(&[("temper", "Temper", 1)]),
-            graph_context: None,
-            graph_context,
         })
     }
 

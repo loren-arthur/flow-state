@@ -22,6 +22,7 @@ fn ctx_for_port(port: u16) -> RuntimeContext {
         agent_type: None,
         session_id: None,
         api_key: None,
+        graph_data_dir: None,
     })
     .expect("ctx")
 }
@@ -35,6 +36,7 @@ fn ctx_for_url(url: &str) -> RuntimeContext {
         agent_type: None,
         session_id: None,
         api_key: None,
+        graph_data_dir: None,
     })
     .expect("ctx")
 }
@@ -120,12 +122,6 @@ async fn start_test_temper_server() -> (u16, oneshot::Sender<()>) {
 #[tokio::test]
 async fn mcp_initialize_handshake() {
     let mut ctx = ctx_for_port(3001);
-    let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
-        temper_port: 3001,
-        apps: vec![],
-        data_dir: None,
-    })
-    .expect("ctx");
 
     let response = rpc(
         &mut ctx,
@@ -139,7 +135,6 @@ async fn mcp_initialize_handshake() {
                     "name": "claude-code",
                     "version": "1.0.42"
                 }
-                "protocolVersion": "2024-11-05"
             }
         }),
     )
@@ -247,14 +242,6 @@ async fn mcp_initialize_without_client_info_keeps_defaults() {
 #[tokio::test]
 async fn tool_list_has_single_execute_tool() {
     let mut ctx = ctx_for_port(3001);
-async fn search_returns_filtered_spec_data() {
-    let tmp = write_temp_specs();
-    let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
-        temper_port: 3001,
-        apps: vec![app("demo", tmp.path())],
-        data_dir: None,
-    })
-    .expect("ctx");
 
     let response = rpc(
         &mut ctx,
@@ -280,6 +267,7 @@ fn from_config_requires_port_or_url() {
         agent_type: None,
         session_id: None,
         api_key: None,
+        graph_data_dir: None,
     });
     assert!(result.is_err(), "should fail without --port or --url");
     let err = result.err().expect("expected error").to_string();
@@ -331,12 +319,6 @@ async fn execute_url_mode_works() {
 async fn execute_creates_entity_and_reads_it_back() {
     let (port, shutdown) = start_test_temper_server().await;
     let mut ctx = ctx_for_port(port);
-    let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
-        temper_port: port,
-        apps: vec![app("demo", tmp.path())],
-        data_dir: None,
-    })
-    .expect("ctx");
 
     let response = rpc(
         &mut ctx,
@@ -364,12 +346,6 @@ return fetched['fields']['customer']
 async fn execute_invalid_action_returns_409_cleanly() {
     let (port, shutdown) = start_test_temper_server().await;
     let mut ctx = ctx_for_port(port);
-    let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
-        temper_port: port,
-        apps: vec![app("demo", tmp.path())],
-        data_dir: None,
-    })
-    .expect("ctx");
 
     let response = rpc(
             &mut ctx,
@@ -396,42 +372,9 @@ return 'unreachable'
 }
 
 #[tokio::test]
-async fn sandbox_blocks_filesystem_access() {
-    let tmp = write_temp_specs();
-    let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
-        temper_port: 3001,
-        apps: vec![app("demo", tmp.path())],
-        data_dir: None,
-    })
-    .expect("ctx");
-
-    let response = rpc(
-        &ctx,
-        call_tool_request(5, "search", "import os\nreturn open('/etc/passwd').read()"),
-    )
-    .await;
-
-    let (text, is_error) = tool_text(&response);
-    assert!(is_error, "search should fail for filesystem access");
-    assert!(
-        text.contains("blocked OS access")
-            || text.contains("sandbox")
-            || text.contains("NameError")
-            || text.contains("open"),
-        "expected sandbox error, got: {text}"
-    );
-}
-
-#[tokio::test]
 async fn execute_supports_compound_operation() {
     let (port, shutdown) = start_test_temper_server().await;
     let mut ctx = ctx_for_port(port);
-    let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
-        temper_port: port,
-        apps: vec![app("demo", tmp.path())],
-        data_dir: None,
-    })
-    .expect("ctx");
 
     let response = rpc(
         &mut ctx,
@@ -496,6 +439,7 @@ async fn e2e_agent_denial_human_approve_retry() {
         agent_type: Some("claude-code".to_string()),
         session_id: None,
         api_key: None,
+        graph_data_dir: None,
     })
     .expect("ctx");
 
@@ -740,6 +684,7 @@ async fn get_decision_status_returns_decision() {
         agent_type: Some("claude-code".to_string()),
         session_id: None,
         api_key: None,
+        graph_data_dir: None,
     })
     .expect("ctx");
 
