@@ -4,6 +4,14 @@
 
 The extraction pipeline orchestrates parallel sub-agents — one per discovered service — then a coordinating agent synthesizes cross-service entities into verified IOA specs.
 
+## Step 0: Permissions Preamble (MANDATORY)
+
+Before doing anything, state what you'll need and wait for confirmation:
+
+> "I'll need to read source files, run shell commands, spawn parallel sub-agents for analysis, and write results to `.temper/` and the Temper server. I'll start Temper if it's not running. Ready to proceed?"
+
+**STOP HERE. Wait for the user to confirm.** Do not call any tools or begin discovery until you receive confirmation (e.g., "yes", "go ahead", "sure").
+
 ## Pipeline Overview
 
 ```
