@@ -328,11 +328,11 @@ async fn get_parent_returns_parent_directly() {
 }
 
 // ---------------------------------------------------------------------------
-// Validation 5: Write rejected without valid token
+// Validation 5: Write succeeds without session token (no gating)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn write_node_rejected_with_bad_token() {
+async fn write_node_succeeds_without_session_token() {
     let graph_ctx = Arc::new(GraphContext::new());
     let ctx = make_ctx_with_graph(graph_ctx.clone());
 
@@ -342,40 +342,30 @@ async fn write_node_rejected_with_bad_token() {
             7,
             "write_node",
             json!({
-                "node": {"layer": "COMPONENT", "type": "STATE"},
-                "session_token": "bad-token"
+                "node": {"layer": "COMPONENT", "type": "STATE"}
             }),
         ),
     )
     .await;
     let (result, is_error) = tool_result(&response);
 
-    assert!(is_error, "write_node with bad token should be an error");
-    assert_eq!(result["error"]["code"], "SessionError");
+    assert!(!is_error, "write_node should succeed without token: {result:#}");
+    let node_id = result["node_id"].as_str().expect("node_id string");
+    assert!(!node_id.is_empty(), "node_id should be non-empty");
 
-    // Verify no node was created
+    // Verify node was created
     let pg = graph_ctx.property_graph.lock().expect("lock");
-    assert_eq!(
-        pg.all_nodes().count(),
-        0,
-        "no nodes should exist after failed write"
-    );
+    assert!(pg.load_node(node_id).is_some(), "node should exist");
 }
 
 // ---------------------------------------------------------------------------
-// Validation 6: Write accepted with valid mock token
+// Validation 6: Write node creates and is loadable
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn write_node_accepted_with_valid_token() {
+async fn write_node_creates_and_is_loadable() {
     let graph_ctx = Arc::new(GraphContext::new());
     let ctx = make_ctx_with_graph(graph_ctx.clone());
-
-    // Enter design mode to get a real session token
-    let dm_response = rpc(&ctx, call_graph_tool(7, "enter_design_mode", json!({}))).await;
-    let (dm_result, dm_err) = tool_result(&dm_response);
-    assert!(!dm_err, "enter_design_mode should succeed: {dm_result:#}");
-    let session_token = dm_result["session_token"].as_str().expect("session_token").to_string();
 
     let response = rpc(
         &ctx,
@@ -383,15 +373,14 @@ async fn write_node_accepted_with_valid_token() {
             8,
             "write_node",
             json!({
-                "node": {"layer": "COMPONENT", "type": "STATE"},
-                "session_token": session_token
+                "node": {"layer": "COMPONENT", "type": "STATE"}
             }),
         ),
     )
     .await;
     let (result, is_error) = tool_result(&response);
 
-    assert!(!is_error, "write_node with valid token should succeed: {result:#}");
+    assert!(!is_error, "write_node should succeed: {result:#}");
     let node_id = result["node_id"].as_str().expect("node_id string");
     assert!(!node_id.is_empty(), "node_id should be non-empty");
 
@@ -422,12 +411,6 @@ async fn write_edge_creates_and_is_queryable() {
     seed_graph(&graph_ctx);
     let ctx = make_ctx_with_graph(graph_ctx);
 
-    // Enter design mode to get a real session token
-    let dm_response = rpc(&ctx, call_graph_tool(9, "enter_design_mode", json!({}))).await;
-    let (dm_result, dm_err) = tool_result(&dm_response);
-    assert!(!dm_err, "enter_design_mode should succeed: {dm_result:#}");
-    let session_token = dm_result["session_token"].as_str().expect("session_token").to_string();
-
     let response = rpc(
         &ctx,
         call_graph_tool(
@@ -439,8 +422,7 @@ async fn write_edge_creates_and_is_queryable() {
                     "to_id": "B",
                     "edge_type": "CROSS_BRANCH_DEP",
                     "branch_id": "br-1"
-                },
-                "session_token": session_token
+                }
             }),
         ),
     )
@@ -500,10 +482,23 @@ async fn graph_tools_appear_in_tools_list() {
         "write_node",
         "write_edge",
         "write_spec_update",
+        "create_proposal",
+        "end_proposal",
+        "discard_proposal",
+        "list_proposals",
+        "get_proposal",
     ] {
         assert!(
             tool_names.contains(expected),
             "tools/list should contain '{expected}', got: {tool_names:?}"
+        );
+    }
+
+    // Old session tools should NOT be present
+    for removed in &["enter_design_mode", "commit", "abort"] {
+        assert!(
+            !tool_names.contains(removed),
+            "tools/list should NOT contain '{removed}'"
         );
     }
 }
@@ -555,4 +550,25 @@ async fn graph_query_searches_seeded_graph() {
     for r in results {
         assert_eq!(r["layer"], "COMPONENT");
     }
+}
+
+// ---------------------------------------------------------------------------
+// get_ioa_spec returns error when no server/file available
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn get_ioa_spec_returns_error_when_not_found() {
+    let graph_ctx = Arc::new(GraphContext::new());
+    let ctx = make_ctx_with_graph(graph_ctx);
+
+    let response = rpc(
+        &ctx,
+        call_graph_tool(50, "get_ioa_spec", json!({"entity": "NonExistent"})),
+    )
+    .await;
+    let (result, _is_error) = tool_result(&response);
+
+    assert_eq!(result["spec_file"], "NonExistent.ioa.toml");
+    assert!(result["content"].is_null());
+    assert_eq!(result["error"], "Spec not found");
 }

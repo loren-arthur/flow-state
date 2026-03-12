@@ -1,6 +1,7 @@
 ---
 name: extract
 description: Extract and analyze a codebase — discovers entities, state machines, and service boundaries, generates verified IOA specs, and populates the Newton property graph for walkthrough.
+allowed-tools: Bash, Read, Glob, Grep, Write, Agent, mcp__temper-graph__write_node, mcp__temper-graph__write_edge, mcp__temper-graph__write_spec_update, mcp__temper-graph__list_proposals, mcp__temper-graph__get_proposal, mcp__temper-graph__graph_status
 ---
 
 # Extract — Code Understanding Pipeline
@@ -8,14 +9,6 @@ description: Extract and analyze a codebase — discovers entities, state machin
 **Use this skill when the user asks to extract, analyze, or understand a codebase.** This skill scans source code, discovers entities and their state machines, generates IOA specs, and deploys them through Temper's verification cascade.
 
 The extraction pipeline orchestrates parallel sub-agents — one per discovered service — then a coordinating agent synthesizes cross-service entities into verified IOA specs.
-
-## Step 0: Permissions Preamble (MANDATORY)
-
-Before doing anything, state what you'll need and wait for confirmation:
-
-> "I'll need to read source files, run shell commands, spawn parallel sub-agents for analysis, and write results to `.temper/` and the Temper server. I'll start Temper if it's not running. Ready to proceed?"
-
-**STOP HERE. Wait for the user to confirm.** Do not call any tools or begin discovery until you receive confirmation (e.g., "yes", "go ahead", "sure").
 
 ## Pipeline Overview
 
@@ -263,16 +256,7 @@ Return the corrected IOA TOML.
 
 After all entities pass Temper verification, write them into the Newton property graph via the `temper-graph` MCP server (configured in `.mcp.json`).
 
-### 7a. Enter design mode
-
-```
-enter_design_mode()
-→ { session_token: "<token>", session_id: "<id>", snapshot_ref: N }
-```
-
-Save the `session_token` — every write call requires it.
-
-### 7b. Write service nodes
+### 7a. Write service nodes
 
 For each discovered service, write a SERVICE node:
 
@@ -281,13 +265,13 @@ write_node({
   layer: "SERVICE",
   type: "STATE",
   name: "<service_name>"
-}, session_token)
+})
 → { node_id: "svc-<uuid>" }
 ```
 
 Save each service `node_id`.
 
-### 7c. Write entity state nodes
+### 7b. Write entity state nodes
 
 For each canonical entity and each of its states, write an ENTITY node under the service:
 
@@ -299,13 +283,13 @@ write_node({
   name: "<EntityName>.<StateName>",
   impl_refs: [{ file: "<file>", line: <line>, function: "<symbol>" }],
   layer_binding: { spec: "<entity>.ioa.toml", entity: "<EntityName>", state: "<StateName>" }
-}, session_token)
+})
 → { node_id: "n-<uuid>" }
 ```
 
 Save the `node_id` for each state (you'll need them for edges).
 
-### 7d. Write transition edges
+### 7c. Write transition edges
 
 For each transition between states, write a FLOW edge:
 
@@ -316,23 +300,55 @@ write_edge({
   edge_type: "FLOW",
   action: "<transition_name>",
   layer_binding: { spec: "<entity>.ioa.toml", entity: "<EntityName>", transition: "<transition_name>" }
-}, session_token)
+})
 → { edge_id: "e-<uuid>" }
 ```
 
-### 7e. Commit the graph
-
-```
-commit()
-→ { committed: true }
-```
-
-If commit fails (which it shouldn't for extraction — the PassThroughValidator accepts all specs), report the error but do not block the user.
-
-### 7f. Error handling
+### 7d. Error handling
 
 If the `temper-graph` MCP server is not available (tools not in scope), skip this step silently — the IOA specs are still deployed to Temper and the user can run `/walkthrough` once the MCP server is configured. Log a note:
 > "Graph population skipped — `temper-graph` MCP server not connected. The IOA specs are live at Temper. Connect the graph MCP server and re-run `/extract` to populate the graph for `/walkthrough`."
+
+### 7e. Rebase open proposals
+
+After extraction completes, check for open proposals:
+
+```
+list_proposals()
+→ [{ id, name, status, event_count, created_at }]
+```
+
+For each proposal with `status: "open"`:
+
+1. **Attempt to re-apply** the proposal's events on the new base graph. For each event in the proposal log, check whether referenced `node_id` values still exist in the base graph after re-extraction.
+
+2. **If all events apply cleanly**: The proposal is automatically rebased. Report:
+   > "Rebased proposal '**{name}**' — {N} changes apply cleanly."
+
+3. **If conflicts are detected** (referenced nodes no longer exist): Collect the failing events and launch an agent to resolve:
+
+```
+The following proposal events failed to re-apply after re-extraction:
+
+PROPOSAL: {proposal_name}
+CONFLICT: NodeCreated event for "{node_name}" references parent_id "{parent_id}" which no
+longer exists in the base graph after re-extraction.
+
+The node may have been renamed, restructured, or removed during re-extraction.
+
+Suggest one of:
+- Update the proposal's parent_id to match the new graph structure
+- Discard this proposal change (the re-extraction already covers it)
+- Flag as a conflict for manual review
+```
+
+4. Apply the agent's resolution — updated events replace the conflicting ones in the proposal log, discarded events are removed.
+
+5. Report the outcome:
+   > "Rebased proposal '**{name}**' — {M} of {N} changes apply cleanly, {K} conflicts resolved."
+
+   Or if conflicts remain:
+   > "Proposal '**{name}**' has {K} unresolved conflicts — review needed."
 
 ## Step 8: Announce Success
 

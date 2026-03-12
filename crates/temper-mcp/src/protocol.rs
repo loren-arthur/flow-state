@@ -122,9 +122,11 @@ pub(super) async fn dispatch_json_value(ctx: &mut RuntimeContext, raw: Value) ->
                     | "write_node"
                     | "write_edge"
                     | "write_spec_update"
-                    | "enter_design_mode"
-                    | "commit"
-                    | "abort"
+                    | "create_proposal"
+                    | "end_proposal"
+                    | "discard_proposal"
+                    | "list_proposals"
+                    | "get_proposal"
             );
 
             if is_graph_tool {

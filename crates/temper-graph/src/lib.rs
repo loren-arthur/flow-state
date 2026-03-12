@@ -22,4 +22,4 @@ pub use provenance::{
     ProvenanceGraph, ProvenanceNode, ProvenanceSubgraph, ReadRecord, WriteRecord,
 };
 pub use query::{GraphQuery, QueryFilters, QueryResult};
-pub use store::{StoreError, TemperStore};
+pub use store::{ProposalMeta, ProposalStatus, ProposalStore, StoreError, TemperStore};

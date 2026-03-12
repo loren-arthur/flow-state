@@ -1,8 +1,10 @@
 //! Graph MCP tools — read and write tools for Newton property graph access.
 //!
-//! Read tools are always available. Write tools require a valid session token.
+//! Read tools are always available. Write tools route through the
+//! RepresentationManager, which handles base vs proposal log routing.
 //! See docs/newton/components/component-06-graph-mcp-server.md.
 
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -11,20 +13,7 @@ use temper_graph::{
     Edge, Event, EventLog, GraphQuery, Node, PropertyGraph, ProvenanceGraph, QueryFilters,
     TemperStore,
 };
-use temper_represent::{RepresentationManager, TemperValidator, TemperValidationResult};
-
-// ---------------------------------------------------------------------------
-// Pass-through TemperValidator for MCP context (no real Temper subprocess yet)
-// ---------------------------------------------------------------------------
-
-/// Accepts all spec changes as valid. Replace with real temper-verify call in production.
-struct PassThroughValidator;
-
-impl TemperValidator for PassThroughValidator {
-    fn validate_spec(&self, _spec_file: &str, _content: &str) -> TemperValidationResult {
-        TemperValidationResult { passed: true, level_reached: "L3".to_string(), errors: vec![] }
-    }
-}
+use temper_represent::RepresentationManager;
 
 // ---------------------------------------------------------------------------
 // GraphContext
@@ -42,7 +31,7 @@ pub struct GraphContext {
     pub query_engine: Arc<Mutex<GraphQuery>>,
     /// Event log.
     pub event_log: Arc<Mutex<EventLog>>,
-    /// Representation manager for design session lifecycle.
+    /// Representation manager for proposal lifecycle and write routing.
     pub representation: Arc<Mutex<RepresentationManager>>,
     /// Optional persistent store (present when `--data` is given).
     pub store: Option<Arc<Mutex<TemperStore>>>,
@@ -65,6 +54,7 @@ impl GraphContext {
     ///
     /// Opens (or creates) the store at `data_dir`, replays persisted events
     /// into the property graph and query engine, then returns the context.
+    /// Also configures the proposal store for `.temper/proposals/`.
     pub fn from_store(data_dir: &Path) -> Result<Self, temper_graph::StoreError> {
         let temper_store = TemperStore::open(data_dir)?;
 
@@ -81,18 +71,19 @@ impl GraphContext {
             query_engine.on_event(event, &property_graph);
         }
 
-        // Share the event log from the store with GraphContext.
-        // The store owns the canonical log; we expose a separate Arc<Mutex<EventLog>>
-        // for read paths that need it, seeded from the store's log.
-        // For writes, we go through the store to ensure persistence.
-        let event_log = EventLog::new(); // Writes go through store; reads use store's log.
+        // Writes go through store; reads use store's log.
+        let event_log = EventLog::new();
+
+        // Configure RepresentationManager with proposals directory.
+        let repr = RepresentationManager::new()
+            .with_proposals_dir(&data_dir.to_path_buf());
 
         Ok(Self {
             property_graph: Arc::new(Mutex::new(property_graph)),
             provenance_graph: Arc::new(Mutex::new(ProvenanceGraph::new())),
             query_engine: Arc::new(Mutex::new(query_engine)),
             event_log: Arc::new(Mutex::new(event_log)),
-            representation: Arc::new(Mutex::new(RepresentationManager::new())),
+            representation: Arc::new(Mutex::new(repr)),
             store: Some(Arc::new(Mutex::new(temper_store))),
         })
     }
@@ -114,10 +105,12 @@ impl GraphContext {
             "write_node" => self.tool_write_node(arguments),
             "write_edge" => self.tool_write_edge(arguments),
             "write_spec_update" => self.tool_write_spec_update(arguments),
-            // Session management tools
-            "enter_design_mode" => self.tool_enter_design_mode(),
-            "commit" => self.tool_commit(),
-            "abort" => self.tool_abort(),
+            // Proposal tools
+            "create_proposal" => self.tool_create_proposal(arguments),
+            "end_proposal" => self.tool_end_proposal(arguments),
+            "discard_proposal" => self.tool_discard_proposal(arguments),
+            "list_proposals" => self.tool_list_proposals(arguments),
+            "get_proposal" => self.tool_get_proposal(arguments),
             _ => error_response("NotFound", &format!("unknown graph tool '{name}'")),
         }
     }
@@ -272,74 +265,52 @@ impl GraphContext {
         json!({ "edges": edges, "nodes": nodes })
     }
 
+    /// Get IOA spec content for an entity.
+    ///
+    /// Tries HTTP GET to the Temper server first, falls back to reading from
+    /// `.temper/specs/{entity}.ioa.toml` on disk.
     fn tool_get_ioa_spec(&self, args: &Value) -> Value {
-        let spec = args.get("spec").and_then(Value::as_str).unwrap_or("");
-        let entity = args.get("entity").and_then(Value::as_str).unwrap_or("");
-        // Read spec file from disk if it exists; otherwise return empty partial
-        let content = std::fs::read_to_string(spec).unwrap_or_default();
-        if content.is_empty() {
-            json!({
-                "content": "",
-                "validation_level": "partial",
-                "failure_reason": format!("spec file '{spec}' not found")
-            })
-        } else {
-            json!({
+        let entity = match args.get("entity").and_then(Value::as_str) {
+            Some(e) => e,
+            None => return error_response("InvalidParams", "missing required 'entity'"),
+        };
+        let tenant = args.get("tenant").and_then(Value::as_str).unwrap_or("default");
+        let spec_file = format!("{entity}.ioa.toml");
+
+        // Try HTTP GET to Temper server
+        if let Some(content) = fetch_spec_from_server(tenant, entity) {
+            return json!({
+                "spec_file": spec_file,
                 "content": content,
-                "entity": entity,
-                "validation_level": "L3",
-                "failure_reason": null
-            })
+            });
         }
-    }
 
-    // -----------------------------------------------------------------------
-    // Session management tools
-    // -----------------------------------------------------------------------
-
-    /// Enter design mode — returns a session token for write operations.
-    fn tool_enter_design_mode(&self) -> Value {
-        let mut repr = self.representation.lock().expect("lock");
-        match repr.enter_design_mode() {
-            Ok(session) => json!({
-                "session_token": session.session_token,
-                "session_id": session.session_id,
-                "snapshot_ref": session.snapshot_ref,
-            }),
-            Err(e) => json!({
-                "error": { "code": "SessionError", "message": format!("{e:?}") }
-            }),
+        // Fallback: read from .temper/specs/ directory
+        if let Some(ref store) = self.store {
+            let s = store.lock().expect("lock");
+            let spec_path = s.data_dir().join("specs").join(&spec_file);
+            if let Ok(content) = std::fs::read_to_string(&spec_path) {
+                return json!({
+                    "spec_file": spec_file,
+                    "content": content,
+                });
+            }
         }
-    }
 
-    /// Commit the active design session — runs Temper validation on modified specs.
-    fn tool_commit(&self) -> Value {
-        let mut repr = self.representation.lock().expect("lock");
-        let validator = PassThroughValidator;
-        match repr.commit(&validator) {
-            Ok(temper_represent::CommitResult::Success) => json!({ "committed": true }),
-            Ok(temper_represent::CommitResult::ValidationFailed { errors }) => json!({
-                "error": {
-                    "code": "TemperValidationError",
-                    "message": "Spec validation failed — session remains open",
-                    "details": errors,
-                }
-            }),
-            Err(e) => json!({
-                "error": { "code": "CommitError", "message": format!("{e:?}") }
-            }),
+        // Also try CWD-relative .temper/specs/
+        let local_path = format!(".temper/specs/{spec_file}");
+        if let Ok(content) = std::fs::read_to_string(&local_path) {
+            return json!({
+                "spec_file": spec_file,
+                "content": content,
+            });
         }
-    }
 
-    /// Abort the active design session — discards all uncommitted changes.
-    fn tool_abort(&self) -> Value {
-        let mut repr = self.representation.lock().expect("lock");
-        match repr.abort() {
-            Ok(()) => json!({ "aborted": true }),
-            Err(e) => json!({
-                "error": { "code": "SessionError", "message": format!("{e:?}") }
-            }),
-        }
+        json!({
+            "spec_file": spec_file,
+            "content": null,
+            "error": "Spec not found",
+        })
     }
 
     fn tool_get_parent(&self, args: &Value) -> Value {
@@ -396,25 +367,44 @@ impl GraphContext {
     }
 
     // -----------------------------------------------------------------------
-    // Persistence-aware append
+    // Persistence-aware append (with proposal routing)
     // -----------------------------------------------------------------------
 
-    /// Append an event to the log (persisted if store is present), apply to
-    /// property graph, and update query engine.
+    /// Append an event, routing through the `RepresentationManager`.
+    ///
+    /// If a proposal is active, the event goes to the proposal log.
+    /// Otherwise it goes to the persistent store (if configured) or the
+    /// in-memory event log.
+    ///
+    /// In all cases, the event is applied to the shared property graph and
+    /// query engine so the combined read view stays current.
     fn append_event(&self, event: Event) -> Result<(), String> {
-        if let Some(ref store) = self.store {
+        let is_proposal_active = {
+            let repr = self.representation.lock().expect("lock");
+            repr.is_proposal_active()
+        };
+
+        if is_proposal_active {
+            // Route to proposal log via RepresentationManager
+            let mut repr = self.representation.lock().expect("lock");
+            repr.append_event(event.clone()).map_err(|e| e.to_string())?;
+        } else if let Some(ref store) = self.store {
+            // Base path: persist to store
             store
                 .lock()
                 .expect("lock")
                 .append(event.clone())
                 .map_err(|e| e.to_string())?;
         } else {
+            // In-memory fallback
             self.event_log
                 .lock()
                 .expect("lock")
                 .append(event.clone())
                 .map_err(|e| e.to_string())?;
         }
+
+        // Always apply to shared property graph + query engine
         self.property_graph
             .lock()
             .expect("lock")
@@ -430,29 +420,6 @@ impl GraphContext {
     // -----------------------------------------------------------------------
 
     fn tool_write_node(&self, args: &Value) -> Value {
-        let session_token = match args.get("session_token").and_then(Value::as_str) {
-            Some(t) => t,
-            None => {
-                return json!({
-                    "error": {
-                        "code": "SessionError",
-                        "message": "no active design session"
-                    }
-                })
-            }
-        };
-        {
-            let repr = self.representation.lock().expect("lock");
-            if !repr.validate_write(session_token) {
-                return json!({
-                    "error": {
-                        "code": "SessionError",
-                        "message": "no active design session or invalid token"
-                    }
-                });
-            }
-        }
-
         let node = match args.get("node") {
             Some(n) => n,
             None => return error_response("InvalidParams", "missing required 'node'"),
@@ -513,29 +480,6 @@ impl GraphContext {
     }
 
     fn tool_write_edge(&self, args: &Value) -> Value {
-        let session_token = match args.get("session_token").and_then(Value::as_str) {
-            Some(t) => t,
-            None => {
-                return json!({
-                    "error": {
-                        "code": "SessionError",
-                        "message": "no active design session"
-                    }
-                })
-            }
-        };
-        {
-            let repr = self.representation.lock().expect("lock");
-            if !repr.validate_write(session_token) {
-                return json!({
-                    "error": {
-                        "code": "SessionError",
-                        "message": "no active design session or invalid token"
-                    }
-                });
-            }
-        }
-
         let edge = match args.get("edge") {
             Some(e) => e,
             None => return error_response("InvalidParams", "missing required 'edge'"),
@@ -585,34 +529,35 @@ impl GraphContext {
     }
 
     fn tool_write_spec_update(&self, args: &Value) -> Value {
-        let session_token = match args.get("session_token").and_then(Value::as_str) {
-            Some(t) => t,
-            None => {
-                return json!({
-                    "error": {
-                        "code": "SessionError",
-                        "message": "no active design session"
-                    }
-                })
-            }
-        };
-        {
-            let repr = self.representation.lock().expect("lock");
-            if !repr.validate_write(session_token) {
-                return json!({
-                    "error": {
-                        "code": "SessionError",
-                        "message": "no active design session or invalid token"
-                    }
-                });
-            }
-        }
-
         let spec_file = match args.get("spec").and_then(Value::as_str) {
             Some(s) => s.to_string(),
             None => return error_response("InvalidParams", "missing required 'spec'"),
         };
+        let entity = args.get("entity").and_then(Value::as_str).unwrap_or("");
         let change = args.get("change").cloned().unwrap_or(json!({}));
+
+        // If proposal is active and spec content is present, try validate-inline
+        let is_proposal_active = {
+            let repr = self.representation.lock().expect("lock");
+            repr.is_proposal_active()
+        };
+
+        if is_proposal_active {
+            if let Some(content) = change.get("content").and_then(Value::as_str) {
+                if let Some(errors) = validate_spec_inline(entity, content) {
+                    if !errors.is_empty() {
+                        return json!({
+                            "error": {
+                                "code": "SpecValidationError",
+                                "message": "Spec validation failed — change not logged",
+                                "details": errors,
+                            }
+                        });
+                    }
+                }
+                // If validate_spec_inline returns None, server not reachable — log anyway
+            }
+        }
 
         let event = Event::SpecUpdated {
             spec_file,
@@ -623,6 +568,243 @@ impl GraphContext {
             Ok(()) => json!(null),
             Err(e) => error_response("Error", &e),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Proposal tools
+    // -----------------------------------------------------------------------
+
+    /// Create a new proposal and set it as the active write target.
+    fn tool_create_proposal(&self, args: &Value) -> Value {
+        let name = match args.get("name").and_then(Value::as_str) {
+            Some(n) => n,
+            None => return error_response("InvalidParams", "missing required 'name'"),
+        };
+        let rationale = args.get("rationale").and_then(Value::as_str);
+
+        let mut repr = self.representation.lock().expect("lock");
+        match repr.create_proposal(name, rationale) {
+            Ok(id) => json!({ "proposal_id": id }),
+            Err(e) => error_response("ProposalError", &e.to_string()),
+        }
+    }
+
+    /// Finalize the active proposal and generate a handoff document.
+    fn tool_end_proposal(&self, _args: &Value) -> Value {
+        let mut repr = self.representation.lock().expect("lock");
+        let proposal_id = match repr.end_proposal() {
+            Ok(id) => id,
+            Err(e) => return error_response("ProposalError", &e.to_string()),
+        };
+
+        // Generate handoff.md from proposal event log
+        let handoff_path = match self.generate_handoff(&repr, &proposal_id) {
+            Ok(path) => path,
+            Err(e) => {
+                return json!({
+                    "proposal_id": proposal_id,
+                    "handoff_path": null,
+                    "handoff_error": e,
+                });
+            }
+        };
+
+        json!({
+            "proposal_id": proposal_id,
+            "handoff_path": handoff_path,
+        })
+    }
+
+    /// Discard a proposal by ID.
+    fn tool_discard_proposal(&self, args: &Value) -> Value {
+        let id = match args.get("id").and_then(Value::as_str) {
+            Some(id) => id,
+            None => return error_response("InvalidParams", "missing required 'id'"),
+        };
+
+        let mut repr = self.representation.lock().expect("lock");
+        match repr.discard_proposal(id) {
+            Ok(()) => json!({ "discarded": true }),
+            Err(e) => error_response("ProposalError", &e.to_string()),
+        }
+    }
+
+    /// List all proposals, optionally filtered by status.
+    fn tool_list_proposals(&self, args: &Value) -> Value {
+        let status_filter = args.get("status").and_then(Value::as_str);
+
+        let repr = self.representation.lock().expect("lock");
+        match repr.list_proposals() {
+            Ok(proposals) => {
+                let filtered: Vec<Value> = proposals
+                    .into_iter()
+                    .filter(|p| {
+                        match status_filter {
+                            Some("open") => p.status == temper_graph::ProposalStatus::Open,
+                            Some("closed") => p.status == temper_graph::ProposalStatus::Closed,
+                            _ => true,
+                        }
+                    })
+                    .map(|p| {
+                        json!({
+                            "id": p.id,
+                            "name": p.name,
+                            "status": format!("{:?}", p.status),
+                            "based_on_ref": p.based_on_ref,
+                            "created_at": p.created_at,
+                            "rationale": p.rationale,
+                        })
+                    })
+                    .collect();
+                json!(filtered)
+            }
+            Err(e) => error_response("ProposalError", &e.to_string()),
+        }
+    }
+
+    /// Get full details of a proposal including its event log summary.
+    fn tool_get_proposal(&self, args: &Value) -> Value {
+        let id = match args.get("id").and_then(Value::as_str) {
+            Some(id) => id,
+            None => return error_response("InvalidParams", "missing required 'id'"),
+        };
+
+        let repr = self.representation.lock().expect("lock");
+        let store = match repr.proposal_store() {
+            Some(s) => s,
+            None => return error_response("ProposalError", "proposal store not configured"),
+        };
+
+        let meta = match store.load_meta(id) {
+            Ok(m) => m,
+            Err(e) => return error_response("ProposalError", &e.to_string()),
+        };
+
+        let log = match store.open_log(id) {
+            Ok(l) => l,
+            Err(e) => return error_response("ProposalError", &e.to_string()),
+        };
+
+        let changes = summarize_event_log(&log);
+
+        json!({
+            "id": meta.id,
+            "name": meta.name,
+            "status": format!("{:?}", meta.status),
+            "based_on_ref": meta.based_on_ref,
+            "created_at": meta.created_at,
+            "rationale": meta.rationale,
+            "event_count": log.current_position(),
+            "changes": changes,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Handoff generation
+    // -----------------------------------------------------------------------
+
+    /// Generate a handoff.md document for a closed proposal.
+    fn generate_handoff(
+        &self,
+        repr: &RepresentationManager,
+        proposal_id: &str,
+    ) -> Result<String, String> {
+        let store = repr.proposal_store().ok_or("proposal store not configured")?;
+        let meta = store.load_meta(proposal_id).map_err(|e| e.to_string())?;
+        let log = store.open_log(proposal_id).map_err(|e| e.to_string())?;
+
+        let mut md = String::new();
+        md.push_str(&format!("# Proposal: {}\n\n", meta.name));
+        if let Some(ref rationale) = meta.rationale {
+            md.push_str(&format!("**Rationale:** {rationale}\n\n"));
+        }
+        md.push_str(&format!("**Status:** {:?}\n", meta.status));
+        md.push_str(&format!("**Based on ref:** {}\n", meta.based_on_ref));
+        md.push_str(&format!("**Created:** {}\n\n", meta.created_at));
+        md.push_str("## Changes\n\n");
+
+        // First pass: build node_id → human name map from NodeLayerBound events
+        use std::collections::HashMap;
+        let mut node_names: HashMap<String, String> = HashMap::new();
+        for (_pos, event) in log.read_from(0) {
+            if let Event::NodeLayerBound { node_id, entity, state_or_action, .. } = event {
+                let name = if let Some(s) = state_or_action {
+                    format!("{entity}.{s}")
+                } else {
+                    entity.clone()
+                };
+                node_names.insert(node_id.clone(), name);
+            }
+        }
+        let node_name = |id: &str| node_names.get(id).cloned().unwrap_or_else(|| id.to_string());
+
+        // Second pass: render changes using names where available
+        let mut skip_next_binding = std::collections::HashSet::new();
+        for (_pos, event) in log.read_from(0) {
+            match event {
+                Event::NodeCreated { id, layer, node_type, .. } => {
+                    let name = node_name(id);
+                    md.push_str(&format!("- **Added {layer}:** `{name}` ({node_type})\n"));
+                    if node_names.contains_key(id.as_str()) {
+                        skip_next_binding.insert(id.clone());
+                    }
+                }
+                Event::NodeLayerBound { node_id, .. } if skip_next_binding.contains(node_id) => {
+                    // already merged into the NodeCreated line above
+                }
+                Event::NodeLayerBound { node_id, entity, state_or_action, .. } => {
+                    let state_str = state_or_action.as_ref().map_or(String::new(), |s| format!(" state `{s}`"));
+                    md.push_str(&format!("  - `{node_id}` → {entity}{state_str}\n"));
+                }
+                Event::EdgeCreated { from_id, to_id, action, .. } => {
+                    let from = node_name(from_id);
+                    let to = node_name(to_id);
+                    let action_str = action.as_ref().map_or(String::new(), |a| format!(": {a}"));
+                    md.push_str(&format!("- **Added transition{action_str}** — `{from}` → `{to}`\n"));
+                }
+                Event::SpecUpdated { spec_file, change } => {
+                    md.push_str(&format!("\n### IOA Spec change: `{spec_file}`\n\n"));
+                    if let Some(before) = change.get("before").and_then(Value::as_str) {
+                        md.push_str("**Before:**\n```toml\n");
+                        md.push_str(before);
+                        md.push_str("\n```\n\n");
+                    }
+                    if let Some(after) = change.get("after").and_then(Value::as_str) {
+                        md.push_str("**After:**\n```toml\n");
+                        md.push_str(after);
+                        md.push_str("\n```\n");
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Affected source files (from impl_refs on touched base nodes)
+        let affected_files: Vec<String> = {
+            let graph = self.property_graph.lock().unwrap();
+            let mut files = std::collections::BTreeSet::new();
+            for node_id in node_names.keys() {
+                if let Some(node) = graph.load_node(node_id) {
+                    for r in &node.impl_refs {
+                        files.insert(r.file.clone());
+                    }
+                }
+            }
+            files.into_iter().collect()
+        };
+        if !affected_files.is_empty() {
+            md.push_str("\n## Affected Source Files\n\n");
+            for f in &affected_files {
+                md.push_str(&format!("- `{f}`\n"));
+            }
+        }
+
+        // Write handoff to proposal directory
+        let proposal_dir = store.proposals_dir().join(proposal_id);
+        let handoff_path = proposal_dir.join("handoff.md");
+        std::fs::write(&handoff_path, &md).map_err(|e| e.to_string())?;
+
+        Ok(handoff_path.display().to_string())
     }
 }
 
@@ -653,6 +835,154 @@ fn error_response(code: &str, message: &str) -> Value {
 /// Generate a new UUID v4.
 fn new_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+/// Summarize events from a proposal log into a JSON array of change descriptions.
+fn summarize_event_log(log: &EventLog) -> Vec<Value> {
+    let mut changes = Vec::new();
+    for (_pos, event) in log.read_from(0) {
+        let summary = match event {
+            Event::NodeCreated { id, layer, node_type, .. } => {
+                json!({ "type": "node_created", "id": id, "layer": layer, "node_type": node_type })
+            }
+            Event::NodeLayerBound { node_id, entity, .. } => {
+                json!({ "type": "node_bound", "node_id": node_id, "entity": entity })
+            }
+            Event::EdgeCreated { id, from_id, to_id, edge_type, action, .. } => {
+                json!({ "type": "edge_created", "id": id, "from_id": from_id, "to_id": to_id, "edge_type": edge_type, "action": action })
+            }
+            Event::SpecUpdated { spec_file, .. } => {
+                json!({ "type": "spec_updated", "spec_file": spec_file })
+            }
+            other => {
+                json!({ "type": format!("{:?}", std::mem::discriminant(other)) })
+            }
+        };
+        changes.push(summary);
+    }
+    changes
+}
+
+/// Try to fetch a spec from the Temper server via a blocking HTTP GET.
+///
+/// Returns `None` if the server is not reachable or returns a non-200 status.
+fn fetch_spec_from_server(tenant: &str, entity: &str) -> Option<String> {
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let addr = "127.0.0.1:3333";
+    let path = format!("/api/specs/{tenant}/{entity}.ioa.toml");
+
+    let mut stream = TcpStream::connect_timeout(
+        &addr.parse().ok()?,
+        Duration::from_millis(500),
+    ).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost:3333\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+
+    // Check for 200 OK
+    if response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200") {
+        let body_start = response.find("\r\n\r\n")? + 4;
+        Some(response[body_start..].to_string())
+    } else {
+        None
+    }
+}
+
+/// Try to validate a spec via the Temper server's validate-inline endpoint.
+///
+/// Fetches the current CSDL from the server, then POSTs `{ tenant, specs: { model.csdl.xml,
+/// <entity>.ioa.toml } }` to `/api/specs/validate-inline`.  Reads the streaming NDJSON response
+/// and returns the summary from the last `"type":"summary"` line.
+///
+/// Returns `Some(errors)` if the server responded (empty vec = valid).
+/// Returns `None` if the server is not reachable or CSDL can't be fetched (best-effort).
+fn validate_spec_inline(entity: &str, content: &str) -> Option<Vec<String>> {
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    // Fetch current CSDL from disk — required by validate-inline.
+    // The Temper server has no GET endpoint for CSDL, so we read from .temper/specs/.
+    let csdl = std::fs::read_to_string(".temper/specs/model.csdl.xml").ok()?;
+
+    let spec_file = format!("{entity}.ioa.toml");
+    let body = serde_json::json!({
+        "tenant": "_validate",
+        "specs": {
+            "model.csdl.xml": csdl,
+            spec_file: content,
+        }
+    });
+    let body_str = body.to_string();
+
+    let addr = "127.0.0.1:3333";
+    let mut stream = TcpStream::connect_timeout(
+        &addr.parse().ok()?,
+        Duration::from_millis(500),
+    ).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok()?;
+
+    let request = format!(
+        "POST /api/specs/validate-inline HTTP/1.1\r\nHost: localhost:3333\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body_str.len(),
+        body_str,
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+
+    // Response is streaming NDJSON after the HTTP headers.
+    if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
+        // Non-200 means lint/parse error — extract body as error message.
+        if let Some(body_start) = response.find("\r\n\r\n") {
+            let body = response[body_start + 4..].trim();
+            return Some(vec![format!("Spec rejected: {body}")]);
+        }
+        return Some(vec!["Spec validation failed (server error)".to_string()]);
+    }
+
+    let body_start = response.find("\r\n\r\n")? + 4;
+    let ndjson_body = &response[body_start..];
+
+    // Find the last "summary" line in the NDJSON stream.
+    for line in ndjson_body.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            if parsed.get("type").and_then(Value::as_str) == Some("summary") {
+                let all_passed = parsed.get("all_passed").and_then(Value::as_bool).unwrap_or(true);
+                if all_passed {
+                    return Some(Vec::new());
+                }
+                // Collect per-entity failure summaries from the entities map.
+                let mut errors = Vec::new();
+                if let Some(entities) = parsed.get("entities").and_then(Value::as_object) {
+                    for (ent, passed) in entities {
+                        if passed.as_bool() == Some(false) {
+                            errors.push(format!("{ent}: verification failed"));
+                        }
+                    }
+                }
+                if errors.is_empty() {
+                    errors.push("Spec validation failed".to_string());
+                }
+                return Some(errors);
+            }
+        }
+    }
+
+    // No summary line found — best-effort, allow write.
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -741,14 +1071,14 @@ pub fn graph_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_ioa_spec",
-            "description": "Read IOA spec file content for an entity.",
+            "description": "Get the current IOA TOML spec for an entity from the Temper server.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "spec": { "type": "string", "description": "Spec file name" },
-                    "entity": { "type": "string", "description": "Entity name" }
+                    "entity": { "type": "string", "description": "Entity name, e.g. 'VCluster'" },
+                    "tenant": { "type": "string", "description": "Tenant name (defaults to 'default')" }
                 },
-                "required": ["spec", "entity"],
+                "required": ["entity"],
                 "additionalProperties": false
             }
         }),
@@ -778,7 +1108,7 @@ pub fn graph_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "write_node",
-            "description": "Create a new node in the proposed representation. Requires valid session token.",
+            "description": "Create a new node in the property graph. Routes to the active proposal if one is open, otherwise writes to the base graph.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -800,16 +1130,15 @@ pub fn graph_tool_definitions() -> Vec<Value> {
                                 }
                             }
                         }
-                    },
-                    "session_token": { "type": "string", "description": "Design session token" }
+                    }
                 },
-                "required": ["node", "session_token"],
+                "required": ["node"],
                 "additionalProperties": false
             }
         }),
         json!({
             "name": "write_edge",
-            "description": "Create a new edge in the proposed representation. Requires valid session token.",
+            "description": "Create a new edge in the property graph. Routes to the active proposal if one is open, otherwise writes to the base graph.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -825,55 +1154,80 @@ pub fn graph_tool_definitions() -> Vec<Value> {
                             "branch_id": { "type": "string" }
                         },
                         "required": ["from_id", "to_id"]
-                    },
-                    "session_token": { "type": "string", "description": "Design session token" }
+                    }
                 },
-                "required": ["edge", "session_token"],
+                "required": ["edge"],
                 "additionalProperties": false
             }
         }),
         json!({
             "name": "write_spec_update",
-            "description": "Apply a change to a proposed IOA spec. Requires valid session token.",
+            "description": "Apply a change to an IOA spec. Routes to the active proposal if one is open. Validates against the Temper server when a proposal is active.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "spec": { "type": "string", "description": "Spec file name" },
                     "entity": { "type": "string", "description": "Entity name" },
-                    "change": { "type": "object", "description": "Spec change object" },
-                    "session_token": { "type": "string", "description": "Design session token" }
+                    "change": { "type": "object", "description": "Spec change object" }
                 },
-                "required": ["spec", "entity", "change", "session_token"],
+                "required": ["spec", "entity", "change"],
                 "additionalProperties": false
             }
         }),
         json!({
-            "name": "enter_design_mode",
-            "description": "Start a Newton design session. Returns a session_token required by write_node, write_edge, write_spec_update.",
+            "name": "create_proposal",
+            "description": "Start a new proposal. Subsequent write_node/write_edge calls route to the proposal log instead of the base graph.",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
-                "required": [],
+                "properties": {
+                    "name": { "type": "string", "description": "Short descriptive name for the proposal" },
+                    "rationale": { "type": "string", "description": "Why this change is being proposed" }
+                },
+                "required": ["name"],
                 "additionalProperties": false
             }
         }),
         json!({
-            "name": "commit",
-            "description": "Commit the active design session. Runs Temper verification on modified specs. Returns {committed:true} on success or a validation error if specs fail.",
+            "name": "end_proposal",
+            "description": "Finalize the active proposal and generate a coding agent handoff document.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
-                "required": [],
                 "additionalProperties": false
             }
         }),
         json!({
-            "name": "abort",
-            "description": "Abort the active design session, discarding all uncommitted changes.",
+            "name": "discard_proposal",
+            "description": "Discard a proposal (deletes it permanently).",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
-                "required": [],
+                "properties": {
+                    "id": { "type": "string", "description": "Proposal ID to discard" }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "list_proposals",
+            "description": "List all proposals.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["open", "closed"], "description": "Filter by status" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_proposal",
+            "description": "Get full details of a proposal including its changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" }
+                },
+                "required": ["id"],
                 "additionalProperties": false
             }
         }),

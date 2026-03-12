@@ -7,8 +7,9 @@
 //! See docs/newton/components/component-16-representation-manager.md
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
-use temper_graph::{Event, EventLog, PropertyGraph};
+use temper_graph::{Event, EventLog, ProposalMeta, ProposalStore, PropertyGraph, StoreError};
 
 // ---------------------------------------------------------------------------
 // Temper validator trait (real impl will call temper-verify)
@@ -76,6 +77,22 @@ pub enum RepresentError {
     /// Property graph error.
     #[error("graph error: {0}")]
     GraphError(#[from] temper_graph::PropertyGraphError),
+
+    /// Store error (proposal persistence).
+    #[error("store error: {0}")]
+    StoreError(#[from] StoreError),
+
+    /// A proposal is already active.
+    #[error("proposal already active: {0}")]
+    ProposalAlreadyActive(String),
+
+    /// No proposal is currently active.
+    #[error("no active proposal")]
+    NoActiveProposal,
+
+    /// No proposal store configured (--data dir not set).
+    #[error("proposal store not configured (no data directory)")]
+    NoProposalStore,
 }
 
 /// Information returned when a design session is started.
@@ -122,6 +139,10 @@ pub struct RepresentationManager {
     spec_snapshots: BTreeMap<String, String>,
     /// Counter for generating session IDs.
     session_counter: u64,
+    /// Active proposal id, if any.
+    active_proposal: Option<String>,
+    /// Proposal store (present when a data directory is configured).
+    proposal_store: Option<ProposalStore>,
 }
 
 impl RepresentationManager {
@@ -134,6 +155,8 @@ impl RepresentationManager {
             spec_store: BTreeMap::new(),
             spec_snapshots: BTreeMap::new(),
             session_counter: 0,
+            active_proposal: None,
+            proposal_store: None,
         }
     }
 
@@ -146,7 +169,18 @@ impl RepresentationManager {
             spec_store: BTreeMap::new(),
             spec_snapshots: BTreeMap::new(),
             session_counter: 0,
+            active_proposal: None,
+            proposal_store: None,
         }
+    }
+
+    /// Configure a proposal store backed by the given data directory.
+    ///
+    /// The proposals directory will be `{data_dir}/proposals/`.
+    pub fn with_proposals_dir(mut self, data_dir: &PathBuf) -> Self {
+        let proposals_dir = data_dir.join("proposals");
+        self.proposal_store = Some(ProposalStore::new(proposals_dir));
+        self
     }
 
     /// Borrow the event log.
@@ -259,7 +293,108 @@ impl RepresentationManager {
         Ok(())
     }
 
+    // -----------------------------------------------------------------------
+    // Proposal lifecycle
+    // -----------------------------------------------------------------------
+
+    /// Whether a proposal is currently active.
+    pub fn is_proposal_active(&self) -> bool {
+        self.active_proposal.is_some()
+    }
+
+    /// Get the active proposal id, if any.
+    pub fn active_proposal_id(&self) -> Option<&str> {
+        self.active_proposal.as_deref()
+    }
+
+    /// Borrow the proposal store, if configured.
+    pub fn proposal_store(&self) -> Option<&ProposalStore> {
+        self.proposal_store.as_ref()
+    }
+
+    /// Create a new proposal and set it as the active proposal.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ProposalAlreadyActive` if a proposal is already open.
+    /// Returns `NoProposalStore` if no data directory was configured.
+    pub fn create_proposal(
+        &mut self,
+        name: &str,
+        rationale: Option<&str>,
+    ) -> Result<String, RepresentError> {
+        if let Some(ref id) = self.active_proposal {
+            return Err(RepresentError::ProposalAlreadyActive(id.clone()));
+        }
+        let store = self
+            .proposal_store
+            .as_ref()
+            .ok_or(RepresentError::NoProposalStore)?;
+
+        let base_ref = self.event_log.current_position();
+        let meta = store.create(name, rationale, base_ref)?;
+        let id = meta.id.clone();
+        self.active_proposal = Some(id.clone());
+        Ok(id)
+    }
+
+    /// End the active proposal (close it) and return its id.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NoActiveProposal` if no proposal is active.
+    pub fn end_proposal(&mut self) -> Result<String, RepresentError> {
+        let id = self
+            .active_proposal
+            .take()
+            .ok_or(RepresentError::NoActiveProposal)?;
+        let store = self
+            .proposal_store
+            .as_ref()
+            .ok_or(RepresentError::NoProposalStore)?;
+        store.close(&id)?;
+        Ok(id)
+    }
+
+    /// Discard a proposal by id, deleting its directory.
+    ///
+    /// If the discarded proposal is the currently active one, the active
+    /// context is cleared first.
+    pub fn discard_proposal(&mut self, id: &str) -> Result<(), RepresentError> {
+        let store = self
+            .proposal_store
+            .as_ref()
+            .ok_or(RepresentError::NoProposalStore)?;
+        // Clear active context before deleting so we don't route to a dead proposal
+        if self.active_proposal.as_deref() == Some(id) {
+            self.active_proposal = None;
+        }
+        store.discard(id)?;
+        Ok(())
+    }
+
+    /// List all proposals (open and closed).
+    ///
+    /// # Errors
+    ///
+    /// Returns `NoProposalStore` if no data directory was configured.
+    pub fn list_proposals(&self) -> Result<Vec<ProposalMeta>, RepresentError> {
+        let store = self
+            .proposal_store
+            .as_ref()
+            .ok_or(RepresentError::NoProposalStore)?;
+        Ok(store.list()?)
+    }
+
+    // -----------------------------------------------------------------------
+    // Event append (with proposal routing)
+    // -----------------------------------------------------------------------
+
     /// Append an event to the log and apply it to the graph.
+    ///
+    /// If a proposal is active, the event is routed to the proposal's event log
+    /// instead of the base log. The event is still applied to the in-memory graph
+    /// so the combined view is up-to-date.
     ///
     /// If the event is a `SpecUpdated`, also update the spec store.
     ///
@@ -275,12 +410,23 @@ impl RepresentationManager {
             }
         }
 
-        let pos = self.event_log.append(event.clone())?;
+        // Route to proposal log if active, otherwise to base log
+        let pos = if let Some(ref proposal_id) = self.active_proposal {
+            let store = self
+                .proposal_store
+                .as_ref()
+                .ok_or(RepresentError::NoProposalStore)?;
+            store.append(proposal_id, &event)?
+        } else {
+            self.event_log.append(event.clone())?
+        };
 
         // Apply to property graph and handle any emitted side-effect events
         let emitted = self.graph.apply_event(&event)?;
         for e in emitted {
-            self.event_log.append(e.clone())?;
+            if self.active_proposal.is_none() {
+                self.event_log.append(e.clone())?;
+            }
             let _ = self.graph.apply_event(&e);
         }
 
@@ -712,5 +858,80 @@ mod tests {
             elapsed
         );
         assert!(!mgr.is_session_active());
+    }
+
+    // -----------------------------------------------------------------------
+    // Proposal routing tests
+    // -----------------------------------------------------------------------
+
+    fn mgr_with_proposals() -> (RepresentationManager, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join(".temper");
+        std::fs::create_dir_all(&data_dir).expect("mkdir");
+        let mgr = RepresentationManager::new().with_proposals_dir(&data_dir);
+        (mgr, tmp)
+    }
+
+    #[test]
+    fn test_proposal_create_and_end() {
+        let (mut mgr, _tmp) = mgr_with_proposals();
+        mgr.append_event(node_created("base1")).expect("ok");
+
+        let id = mgr.create_proposal("My proposal", Some("testing")).expect("create");
+        assert!(mgr.is_proposal_active());
+        assert_eq!(mgr.active_proposal_id(), Some(id.as_str()));
+
+        let ended = mgr.end_proposal().expect("end");
+        assert_eq!(ended, id);
+        assert!(!mgr.is_proposal_active());
+    }
+
+    #[test]
+    fn test_proposal_routing_isolates_events() {
+        let (mut mgr, _tmp) = mgr_with_proposals();
+        mgr.append_event(node_created("base1")).expect("ok");
+        let base_pos = mgr.event_log().current_position();
+
+        let id = mgr.create_proposal("Route test", None).expect("create");
+        mgr.append_event(node_created("proposed1")).expect("ok");
+        mgr.append_event(node_created("proposed2")).expect("ok");
+
+        // Base log should NOT have grown
+        assert_eq!(mgr.event_log().current_position(), base_pos);
+
+        // Proposal log should have the events
+        let store = mgr.proposal_store().expect("store");
+        let log = store.open_log(&id).expect("open_log");
+        assert_eq!(log.current_position(), 2);
+
+        // Graph should still reflect the proposed nodes (combined view)
+        assert!(mgr.graph().load_node("proposed1").is_some());
+        assert!(mgr.graph().load_node("proposed2").is_some());
+    }
+
+    #[test]
+    fn test_proposal_discard_clears_active() {
+        let (mut mgr, _tmp) = mgr_with_proposals();
+        let id = mgr.create_proposal("To discard", None).expect("create");
+        assert!(mgr.is_proposal_active());
+        mgr.discard_proposal(&id).expect("discard");
+        assert!(!mgr.is_proposal_active());
+    }
+
+    #[test]
+    fn test_no_proposal_store_errors() {
+        let mut mgr = RepresentationManager::new();
+        assert!(matches!(
+            mgr.create_proposal("x", None),
+            Err(RepresentError::NoProposalStore)
+        ));
+    }
+
+    #[test]
+    fn test_concurrent_proposal_prevention() {
+        let (mut mgr, _tmp) = mgr_with_proposals();
+        let id = mgr.create_proposal("first", None).expect("create");
+        let result = mgr.create_proposal("second", None);
+        assert!(matches!(result, Err(RepresentError::ProposalAlreadyActive(ref active)) if active == &id));
     }
 }
