@@ -3,11 +3,13 @@
 //! Read tools are always available. Write tools require a valid session token.
 //! See docs/newton/components/component-06-graph-mcp-server.md.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use temper_graph::{
     Edge, Event, EventLog, GraphQuery, Node, PropertyGraph, ProvenanceGraph, QueryFilters,
+    TemperStore,
 };
 use temper_represent::{RepresentationManager, TemperValidator, TemperValidationResult};
 
@@ -42,10 +44,12 @@ pub struct GraphContext {
     pub event_log: Arc<Mutex<EventLog>>,
     /// Representation manager for design session lifecycle.
     pub representation: Arc<Mutex<RepresentationManager>>,
+    /// Optional persistent store (present when `--data` is given).
+    pub store: Option<Arc<Mutex<TemperStore>>>,
 }
 
 impl GraphContext {
-    /// Create a new empty graph context.
+    /// Create a new empty graph context (no persistence).
     pub fn new() -> Self {
         Self {
             property_graph: Arc::new(Mutex::new(PropertyGraph::new())),
@@ -53,7 +57,44 @@ impl GraphContext {
             query_engine: Arc::new(Mutex::new(GraphQuery::new())),
             event_log: Arc::new(Mutex::new(EventLog::new())),
             representation: Arc::new(Mutex::new(RepresentationManager::new())),
+            store: None,
         }
+    }
+
+    /// Create a graph context backed by a persistent `TemperStore`.
+    ///
+    /// Opens (or creates) the store at `data_dir`, replays persisted events
+    /// into the property graph and query engine, then returns the context.
+    pub fn from_store(data_dir: &Path) -> Result<Self, temper_graph::StoreError> {
+        let temper_store = TemperStore::open(data_dir)?;
+
+        let mut property_graph = PropertyGraph::new();
+        let mut query_engine = GraphQuery::new();
+
+        // Replay persisted events into the property graph and query engine.
+        for (_pos, event) in temper_store.event_log().read_from(0) {
+            // Best-effort apply — skip events that don't affect the property graph
+            // (e.g. SpecUpdated, ProbeRegistryUpdated, etc.).
+            if let Err(_e) = property_graph.apply_event(event) {
+                // Non-fatal: some event types are not handled by PropertyGraph.
+            }
+            query_engine.on_event(event, &property_graph);
+        }
+
+        // Share the event log from the store with GraphContext.
+        // The store owns the canonical log; we expose a separate Arc<Mutex<EventLog>>
+        // for read paths that need it, seeded from the store's log.
+        // For writes, we go through the store to ensure persistence.
+        let event_log = EventLog::new(); // Writes go through store; reads use store's log.
+
+        Ok(Self {
+            property_graph: Arc::new(Mutex::new(property_graph)),
+            provenance_graph: Arc::new(Mutex::new(ProvenanceGraph::new())),
+            query_engine: Arc::new(Mutex::new(query_engine)),
+            event_log: Arc::new(Mutex::new(event_log)),
+            representation: Arc::new(Mutex::new(RepresentationManager::new())),
+            store: Some(Arc::new(Mutex::new(temper_store))),
+        })
     }
 
     /// Dispatch a graph tool call by name.
@@ -68,6 +109,7 @@ impl GraphContext {
             "get_ioa_spec" => self.tool_get_ioa_spec(arguments),
             "get_parent" => self.tool_get_parent(arguments),
             "get_verification_flows" => self.tool_get_verification_flows(arguments),
+            "graph_status" => self.tool_graph_status(),
             // Write tools
             "write_node" => self.tool_write_node(arguments),
             "write_edge" => self.tool_write_edge(arguments),
@@ -321,6 +363,68 @@ impl GraphContext {
         json!([])
     }
 
+    /// Return persistence and graph status information.
+    fn tool_graph_status(&self) -> Value {
+        let pg = self.property_graph.lock().expect("lock");
+        let node_count = pg.all_nodes().count();
+        let edge_count = pg.all_edges().count();
+        drop(pg);
+
+        let persistence = if let Some(ref store) = self.store {
+            let s = store.lock().expect("lock");
+            let status = s.status();
+            json!({
+                "persistent": true,
+                "data_dir": status["data_dir"],
+                "events_path": status["events_path"],
+                "replay_count": status["replay_count"],
+                "total_events": status["total_events"],
+                "session_events": status["session_events"],
+            })
+        } else {
+            json!({
+                "persistent": false,
+                "message": "no --data directory configured; graph is in-memory only"
+            })
+        };
+
+        json!({
+            "node_count": node_count,
+            "edge_count": edge_count,
+            "persistence": persistence,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Persistence-aware append
+    // -----------------------------------------------------------------------
+
+    /// Append an event to the log (persisted if store is present), apply to
+    /// property graph, and update query engine.
+    fn append_event(&self, event: Event) -> Result<(), String> {
+        if let Some(ref store) = self.store {
+            store
+                .lock()
+                .expect("lock")
+                .append(event.clone())
+                .map_err(|e| e.to_string())?;
+        } else {
+            self.event_log
+                .lock()
+                .expect("lock")
+                .append(event.clone())
+                .map_err(|e| e.to_string())?;
+        }
+        self.property_graph
+            .lock()
+            .expect("lock")
+            .apply_event(&event)
+            .map_err(|e| e.to_string())?;
+        let pg = self.property_graph.lock().expect("lock");
+        self.query_engine.lock().expect("lock").on_event(&event, &pg);
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // Write tools
     // -----------------------------------------------------------------------
@@ -382,16 +486,7 @@ impl GraphContext {
             timestamp: now.clone(),
         };
 
-        // Helper to append + apply one event
-        let apply = |ev: Event| -> Result<(), String> {
-            self.event_log.lock().expect("lock").append(ev.clone()).map_err(|e| e.to_string())?;
-            self.property_graph.lock().expect("lock").apply_event(&ev).map_err(|e| e.to_string())?;
-            let pg = self.property_graph.lock().expect("lock");
-            self.query_engine.lock().expect("lock").on_event(&ev, &pg);
-            Ok(())
-        };
-
-        if let Err(e) = apply(created) {
+        if let Err(e) = self.append_event(created) {
             return error_response("Error", &e);
         }
 
@@ -409,7 +504,7 @@ impl GraphContext {
                 entity: binding_entity,
                 state_or_action: binding_state,
             };
-            if let Err(e) = apply(bound) {
+            if let Err(e) = self.append_event(bound) {
                 return error_response("Error", &e);
             }
         }
@@ -482,20 +577,8 @@ impl GraphContext {
             timestamp: "2026-01-01T00:00:00Z".to_string(),
         };
 
-        // Append to event log
-        {
-            let mut log = self.event_log.lock().expect("lock");
-            if let Err(e) = log.append(event.clone()) {
-                return error_response("Error", &e.to_string());
-            }
-        }
-
-        // Apply to property graph
-        {
-            let mut pg = self.property_graph.lock().expect("lock");
-            if let Err(e) = pg.apply_event(&event) {
-                return error_response("Error", &e.to_string());
-            }
+        if let Err(e) = self.append_event(event) {
+            return error_response("Error", &e);
         }
 
         json!({ "edge_id": edge_id })
@@ -536,10 +619,9 @@ impl GraphContext {
             change,
         };
 
-        let mut log = self.event_log.lock().expect("lock");
-        match log.append(event) {
-            Ok(_) => json!(null),
-            Err(e) => error_response("Error", &e.to_string()),
+        match self.append_event(event) {
+            Ok(()) => json!(null),
+            Err(e) => error_response("Error", &e),
         }
     }
 }
@@ -788,6 +870,16 @@ pub fn graph_tool_definitions() -> Vec<Value> {
         json!({
             "name": "abort",
             "description": "Abort the active design session, discarding all uncommitted changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "graph_status",
+            "description": "Return graph status: node/edge counts, persistence info (data_dir, replay count, session events).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},

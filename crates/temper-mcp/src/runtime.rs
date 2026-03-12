@@ -58,7 +58,13 @@ impl RuntimeContext {
             ),
         let (spec, app_metadata) = load_apps(&config.apps)?;
         let graph_context = if config.enable_graph {
-            Some(std::sync::Arc::new(GraphContext::new()))
+            let ctx = if let Some(ref data_dir) = config.data_dir {
+                GraphContext::from_store(data_dir)
+                    .context("failed to open TemperStore")?
+            } else {
+                GraphContext::new()
+            };
+            Some(std::sync::Arc::new(ctx))
         } else {
             None
         };

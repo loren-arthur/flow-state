@@ -15,6 +15,7 @@ fn make_ctx_with_graph(graph_ctx: Arc<GraphContext>) -> RuntimeContext {
     let mut ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
         temper_port: 3001,
         apps: vec![],
+        data_dir: None,
     })
     .expect("ctx");
     ctx.graph_context = Some(graph_ctx);

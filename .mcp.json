@@ -2,7 +2,7 @@
   "mcpServers": {
     "temper-graph": {
       "command": "cargo",
-      "args": ["run", "--quiet", "-p", "temper-cli", "--", "mcp", "--graph"],
+      "args": ["run", "--quiet", "-p", "temper-cli", "--", "mcp", "--graph", "--data", ".temper/"],
       "cwd": ".",
       "env": {}
     }

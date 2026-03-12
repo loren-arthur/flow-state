@@ -108,6 +108,10 @@ enum Commands {
         /// Enable Newton graph tools (graph_query, load_node, write_node, etc.)
         #[arg(long, default_value = "false")]
         graph: bool,
+        /// Data directory for persistent graph storage (e.g. `.temper/`).
+        /// Enables JSONL event log persistence and replay on startup.
+        #[arg(long)]
+        data: Option<String>,
     },
 }
 
@@ -155,7 +159,7 @@ async fn main() -> anyhow::Result<()> {
             serve::run(port, apps, os_app, storage, storage_explicit, !no_observe).await?
             serve::run(port, apps, storage, storage_explicit).await?
         }
-        Commands::Mcp { port, app, graph } => {
+        Commands::Mcp { port, app, graph, data } => {
             let mut apps: Vec<(String, String)> = Vec::new();
             for entry in &app {
                 if let Some((name, path)) = entry.split_once('=') {
@@ -164,7 +168,7 @@ async fn main() -> anyhow::Result<()> {
                     anyhow::bail!("Invalid --app format: '{entry}'. Expected name=specs-dir");
                 }
             }
-            mcp::run(port, apps, graph).await?
+            mcp::run(port, apps, graph, data).await?
         }
         Commands::Mcp {
             port,
@@ -449,5 +453,31 @@ mod tests {
             result.is_err(),
             "--port and --url should be mutually exclusive"
         );
+    fn test_cli_parse_mcp_with_data() {
+        let cli = Cli::parse_from([
+            "temper",
+            "mcp",
+            "--graph",
+            "--data",
+            ".temper/",
+        ]);
+        match cli.command {
+            Commands::Mcp { graph, data, .. } => {
+                assert!(graph);
+                assert_eq!(data, Some(".temper/".to_string()));
+            }
+            _ => panic!("expected Mcp command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_mcp_no_data() {
+        let cli = Cli::parse_from(["temper", "mcp"]);
+        match cli.command {
+            Commands::Mcp { data, .. } => {
+                assert!(data.is_none());
+            }
+            _ => panic!("expected Mcp command"),
+        }
     }
 }

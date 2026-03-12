@@ -118,6 +118,7 @@ pub(super) async fn dispatch_json_value(ctx: &mut RuntimeContext, raw: Value) ->
                     | "get_ioa_spec"
                     | "get_parent"
                     | "get_verification_flows"
+                    | "graph_status"
                     | "write_node"
                     | "write_edge"
                     | "write_spec_update"

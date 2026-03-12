@@ -3,6 +3,7 @@ use anyhow::Result;
 pub async fn run(port: Option<u16>, url: Option<String>, agent_id: Option<String>) -> Result<()> {
     let api_key = std::env::var("TEMPER_API_KEY").ok(); // determinism-ok: startup config
 pub async fn run(port: u16, apps: Vec<(String, String)>, enable_graph: bool) -> Result<()> {
+pub async fn run(port: u16, apps: Vec<(String, String)>, enable_graph: bool, data_dir: Option<String>) -> Result<()> {
     let apps = apps
         .into_iter()
         .map(|(name, specs_dir)| temper_mcp::AppConfig {
@@ -40,6 +41,7 @@ pub async fn run(port: u16, apps: Vec<(String, String)>, enable_graph: bool) -> 
         api_key,
         apps,
         enable_graph,
+        data_dir: data_dir.map(|d| d.into()),
     })
     .await
 }

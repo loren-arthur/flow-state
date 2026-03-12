@@ -123,6 +123,7 @@ async fn mcp_initialize_handshake() {
     let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
         temper_port: 3001,
         apps: vec![],
+        data_dir: None,
     })
     .expect("ctx");
 
@@ -251,6 +252,7 @@ async fn search_returns_filtered_spec_data() {
     let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
         temper_port: 3001,
         apps: vec![app("demo", tmp.path())],
+        data_dir: None,
     })
     .expect("ctx");
 
@@ -332,6 +334,7 @@ async fn execute_creates_entity_and_reads_it_back() {
     let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
         temper_port: port,
         apps: vec![app("demo", tmp.path())],
+        data_dir: None,
     })
     .expect("ctx");
 
@@ -364,6 +367,7 @@ async fn execute_invalid_action_returns_409_cleanly() {
     let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
         temper_port: port,
         apps: vec![app("demo", tmp.path())],
+        data_dir: None,
     })
     .expect("ctx");
 
@@ -397,6 +401,7 @@ async fn sandbox_blocks_filesystem_access() {
     let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
         temper_port: 3001,
         apps: vec![app("demo", tmp.path())],
+        data_dir: None,
     })
     .expect("ctx");
 
@@ -424,6 +429,7 @@ async fn execute_supports_compound_operation() {
     let ctx = RuntimeContext::from_config(&McpConfig { enable_graph: false,
         temper_port: port,
         apps: vec![app("demo", tmp.path())],
+        data_dir: None,
     })
     .expect("ctx");
 

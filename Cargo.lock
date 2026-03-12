@@ -5575,6 +5575,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "uuid",
@@ -5629,12 +5630,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "temper-graph",
+ "temper-represent",
  "temper-runtime",
  "temper-sandbox",
  "temper-server",
  "temper-spec",
  "temper-store-turso",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

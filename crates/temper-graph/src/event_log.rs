@@ -57,6 +57,7 @@ impl Event {
 
 /// Append-only event log with node-id secondary index.
 /// See component-01-event-log.md for full spec.
+#[derive(Debug)]
 pub struct EventLog {
     events: Vec<(u64, Event)>,
     /// Secondary index: node_id → positions

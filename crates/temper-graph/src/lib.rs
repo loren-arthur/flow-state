@@ -8,6 +8,7 @@ pub mod probe_registry;
 pub mod property_graph;
 pub mod provenance;
 pub mod query;
+pub mod store;
 
 // Re-export primary public types at crate root.
 pub use event_log::{Event, EventLog, EventLogError};
@@ -21,3 +22,4 @@ pub use provenance::{
     ProvenanceGraph, ProvenanceNode, ProvenanceSubgraph, ReadRecord, WriteRecord,
 };
 pub use query::{GraphQuery, QueryFilters, QueryResult};
+pub use store::{StoreError, TemperStore};

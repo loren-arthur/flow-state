@@ -42,6 +42,9 @@ pub struct McpConfig {
     /// Enable Newton graph tools (graph_query, load_node, write_node, etc.).
     /// Creates a fresh in-memory `GraphContext` on startup.
     pub enable_graph: bool,
+    /// Optional data directory for persistent graph storage (e.g. `.temper/`).
+    /// When set, the event log is persisted as JSONL and replayed on startup.
+    pub data_dir: Option<PathBuf>,
 }
 
 #[cfg(test)]
