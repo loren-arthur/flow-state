@@ -93,7 +93,13 @@ pub(super) async fn dispatch_json_value(ctx: &mut RuntimeContext, raw: Value) ->
             decision surfaces to the human developer for approval."
             }))
         }
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/list" => {
+            let mut tools = tool_definitions();
+            if ctx.graph_context.is_some() {
+                tools.extend(super::graph_tools::graph_tool_definitions());
+            }
+            Ok(json!({ "tools": tools }))
+        }
         "tools/call" => {
             let params: ToolCallParams = match serde_json::from_value(request.params) {
                 Ok(value) => value,
@@ -105,6 +111,18 @@ pub(super) async fn dispatch_json_value(ctx: &mut RuntimeContext, raw: Value) ->
                     ));
                 }
             };
+
+            // Dispatch to graph tools first (they don't use `code`).
+            if let Some(ref graph_ctx) = ctx.graph_context.clone() {
+                if super::graph_tools::graph_tool_names().contains(&params.name.as_str()) {
+                    let result = graph_ctx.dispatch(&params.name, &params.arguments);
+                    let text = serde_json::to_string(&result).unwrap_or_default();
+                    return Some(json_rpc_result(id, json!({
+                        "content": [{"type": "text", "text": text}],
+                        "isError": false
+                    })));
+                }
+            }
 
             let code = match params.arguments.get("code").and_then(Value::as_str) {
                 Some(code) => code,
@@ -158,6 +176,14 @@ pub(super) async fn dispatch_json_value(ctx: &mut RuntimeContext, raw: Value) ->
             };
             json_rpc_error(Some(response_id), code, message)
         }
+    })
+}
+
+fn json_rpc_result(id: Option<Value>, payload: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(Value::Null),
+        "result": payload,
     })
 }
 

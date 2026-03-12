@@ -989,6 +989,17 @@ fn validate_spec_inline(entity: &str, content: &str) -> Option<Vec<String>> {
 // Tool definitions
 // ---------------------------------------------------------------------------
 
+/// Return the names of all graph tools for dispatch routing.
+pub fn graph_tool_names() -> &'static [&'static str] {
+    &[
+        "graph_query", "load_node", "load_subgraph", "get_adjacent",
+        "get_provenance", "get_ioa_spec", "get_parent", "get_verification_flows",
+        "graph_status", "write_node", "write_edge", "write_spec_update",
+        "create_proposal", "end_proposal", "discard_proposal",
+        "list_proposals", "get_proposal",
+    ]
+}
+
 /// Return the JSON schema definitions for all graph tools.
 pub fn graph_tool_definitions() -> Vec<Value> {
     vec![

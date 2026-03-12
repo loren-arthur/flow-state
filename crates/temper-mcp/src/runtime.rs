@@ -1,10 +1,11 @@
 //! MCP runtime context and stdio server loop.
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use monty::MontyObject;
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use super::McpConfig;
+use super::graph_tools::GraphContext;
 use super::protocol::dispatch_json_line;
 
 /// Client identity received from the MCP `initialize` handshake.
@@ -34,6 +35,8 @@ pub(crate) struct RuntimeContext {
     /// Timestamp when this MCP session started (used for agent ID derivation).
     pub(crate) started_at: std::time::Instant,
     sandbox: temper_sandbox::runner::PersistentSandbox,
+    /// Optional graph context for flow-state graph tools.
+    pub(crate) graph_context: Option<std::sync::Arc<GraphContext>>,
 }
 
 impl RuntimeContext {
@@ -46,6 +49,14 @@ impl RuntimeContext {
                  Use --port <n> for a local server or --url <url> for a remote server."
             ),
         };
+        let graph_context = if let Some(ref data_dir) = config.graph_data_dir {
+            let ctx = GraphContext::from_store(data_dir)
+                .context("failed to open graph store")?;
+            Some(std::sync::Arc::new(ctx))
+        } else {
+            None
+        };
+
         Ok(Self {
             base_url,
             http: reqwest::Client::new(),
@@ -59,6 +70,7 @@ impl RuntimeContext {
             client_info: ClientInfo::default(),
             started_at: std::time::Instant::now(), // determinism-ok: startup config, used only for agent ID derivation
             sandbox: temper_sandbox::runner::PersistentSandbox::new(&[("temper", "Temper", 1)]),
+            graph_context,
         })
     }
 
