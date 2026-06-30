@@ -44,6 +44,10 @@ impl RuntimeContext {
         let base_url = match (&config.temper_url, config.temper_port) {
             (Some(url), _) => url.trim_end_matches('/').to_string(),
             (None, Some(port)) => format!("http://127.0.0.1:{port}"),
+            // Graph-only mode: the graph tools never touch `base_url` (only
+            // `run_execute` does), so a missing server is fine. The `execute`
+            // and `search` tools will surface a connection error if invoked.
+            (None, None) if config.graph_data_dir.is_some() => String::new(),
             (None, None) => bail!(
                 "Either --url or --port is required. \
                  Use --port <n> for a local server or --url <url> for a remote server."
